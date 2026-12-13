@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# One-command setup for voicetype; usage() says what it does.
+set -euo pipefail
+DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+# shellcheck source-path=SCRIPTDIR source=lib/setup.sh
+. "$DIR/lib/setup.sh"
+
+# Pins. The Rust version is in rust-toolchain.toml, crates in Cargo.lock.
+
+RUSTUP_VERSION=1.29.3
+
+# -dev packages an Ubuntu 24.04 desktop lacks for the build (webkit2gtk-4.1 and the ones it needs), unpacked without
+# sudo. Launchpad file name without the architecture | sha256 of the amd64 .deb | sha256 of the arm64 .deb
+DEBS="
+libwebkit2gtk-4.1-dev_2.52.6-0ubuntu0.24.04.2|5b50ac16e4478ead2a4573cb212e07b30cd008a008e4c40842a91e5b344ab5d0|84e962a92a08ae6abb83705a0dc6566984b27e38615e18137b9bc8f317cd855e
+libjavascriptcoregtk-4.1-dev_2.52.6-0ubuntu0.24.04.2|aa39a3d140aa6663a1e3a5ce5594254cbe47ce162c2e295525101ce4a26e6cce|6cf48451f65bd594bb5d724da52a802fd170205da392293f246ca54bab3727ee
+libsoup-3.0-dev_3.4.4-5ubuntu0.11|c058d05f3ef6b69b28dfbf581522ea129a36b1942e226cb5a3287438d8db79dd|051659a14066ddfa30b8004363aa7f19622f417f820bf2d8dd81c7a04ced43f0
+libsysprof-capture-4-dev_46.0-1build1|62b040ead6d4522339b4e3d6534e678d5b82b827ffa4364e7dd7892d8d33fb9d|341eebc5fca49a5d78329c39732f83099b5e810ede2d7f299bd680eaa7319494
+libpsl-dev_0.21.2-1.1build1|e2193234ed6300dbfcdd0635e0e0f69e05b3d3b0b6d00db8115cadfafef86ed0|fa3a949e05f9f0d4ffb6a9c194a26537d1c646309110940e00c59a4540159174
+libnghttp2-dev_1.59.0-1ubuntu0.4|6f39f3e4fdeeeff06d4b9ef8101e8e76450d56b9f682a9a57890cb49528fae3d|20a8aaae3f9da3ac39e0c2b361f6fc6a983890e76aa3caeee5deee0958531be3
+"
+
+# ONNX Runtime for Silero VAD: the version ort 2.0.0-rc.10 targets, from Microsoft's official PyPI wheel.
+ORT_VERSION=1.22.0
+ORT_WHEELS=https://files.pythonhosted.org/packages
+# Silero VAD v6.3, pinned by commit.
+SILERO_URL=https://raw.githubusercontent.com/snakers4/silero-vad/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad.onnx
+SILERO_SHA256=f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31
+
+# llama.cpp release builds, CPU and Vulkan per architecture. Build | release file | sha256
+LLAMA_TAG=b12845
+LLAMA_BUILDS="
+x64-vulkan|llama-b12845-bin-ubuntu-vulkan-x64.tar.gz|ac8bd88c03ee9b7507ac63132d95919b2ab6b7fb76a7f861404c95c74912018c
+x64-cpu|llama-b12845-bin-ubuntu-x64.tar.gz|aa5efce2c045895d4df5ce053874aaffe2e3bbba93e75d0f8ba4306b87fcaffe
+arm64-vulkan|llama-b12845-bin-ubuntu-vulkan-arm64.tar.gz|eef8a932b2529275550c27ea12afd530b1d48907c3854c52e35f34943d386e37
+arm64-cpu|llama-b12845-bin-ubuntu-arm64.tar.gz|eeebf119c37905fcc0d69cfe39c3aa341a625c3f377650b8ca204e1667d0fa2c
+"
+
+pick_arch() {
+  TRIPLET=$(uname -m)-linux-gnu
+  case "$(uname -m)" in
+    x86_64)
+      RUST_TARGET=x86_64-unknown-linux-gnu
+      RUSTUP_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+      DEB_ARCH=amd64 LLAMA_ARCH=x64
+      ORT_WHEEL_URL=$ORT_WHEELS/8c/60/16d219b8868cc8e8e51a68519873bdb9f5f24af080b62e917a13fff9989b/onnxruntime-1.22.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+      ORT_WHEEL_SHA256=6964a975731afc19dc3418fad8d4e08c48920144ff590149429a5ebe0d15fb3c ;;
+    aarch64)
+      RUST_TARGET=aarch64-unknown-linux-gnu
+      RUSTUP_SHA256=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+      DEB_ARCH=arm64 LLAMA_ARCH=arm64
+      ORT_WHEEL_URL=$ORT_WHEELS/03/79/36f910cd9fc96b444b0e728bba14607016079786adf032dae61f7c63b4aa/onnxruntime-1.22.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl
+      ORT_WHEEL_SHA256=c8601128eaef79b636152aea76ae6981b7c9fc81a618f584c15d78d42b310f1c ;;
+  esac
+}
+
+usage() {
+  cat <<'EOF'
+Usage: ./setup [--yes] [--backend auto|vulkan|cpu]
+       ./setup --uninstall
+
+Sets up voicetype inside this folder; outside it, only the link ~/.local/bin/voicetype.
+  1. the pinned Rust toolchain, build headers, ONNX Runtime and Silero VAD
+  2. the release build
+  3. the CPU and Vulkan builds of llama.cpp
+  4. the speech model and its audio projector
+  5. the `voicetype` command
+Downloads about 2.9 GB (the models are 2.5 GB) and takes about 6.3 GB of disk.
+Rerunnable: finished steps are skipped and every download is checked against its pinned sha256.
+Update with: git pull && ./setup
+
+  --yes            allow downloads without prompting
+  --backend MODE   select auto, vulkan or cpu
+  --build-only     prepare release files without models or desktop integration
+  --uninstall      remove the voicetype link; keeps the build, the models and state/
+  --help           this text
+
+Needs Linux on x86-64 or arm64, X11, curl, tar, unzip, a C compiler and pkg-config, and gtk3, alsa, dbus,
+openssl, sqlite3, brotli and zlib -dev packages. The webkit2gtk-4.1 headers are downloaded on Ubuntu 24.04 and
+its derivatives; other distributions install them from their own packages.
+EOF
+}
+
+# Debian package for each pkg-config module the build needs.
+debian_package() {
+  case $1 in
+    gtk+-3.0) echo libgtk-3-dev ;;
+    alsa) echo libasound2-dev ;;
+    dbus-1) echo libdbus-1-dev ;;
+    openssl) echo libssl-dev ;;
+    sqlite3) echo libsqlite3-dev ;;
+    libbrotlidec) echo libbrotli-dev ;;
+    zlib) echo zlib1g-dev ;;
+    webkit2gtk-4.1) echo libwebkit2gtk-4.1-dev ;;
+    javascriptcoregtk-4.1) echo libjavascriptcoregtk-4.1-dev ;;
+    libsoup-3.0) echo libsoup-3.0-dev ;;
+  esac
+}
+
+WEBKIT_MODULES="webkit2gtk-4.1 javascriptcoregtk-4.1 libsoup-3.0"
+
+# The pinned .debs are Ubuntu 24.04's; Linux Mint 22 and other derivatives name it in UBUNTU_CODENAME.
+is_noble() {
+  grep -qE '^(UBUNTU_CODENAME|VERSION_CODENAME)="?noble"?$' "$OS_RELEASE" 2>/dev/null
+}
+
+distro_name() {
+  local name
+  name=$(sed -n 's/^PRETTY_NAME=//p' "$OS_RELEASE" 2>/dev/null | tr -d '"')
+  echo "${name:-an unknown distribution}"
+}
+
+# The system's own -dev packages for webkit2gtk-4.1 are installed, so no sysroot is needed.
+system_has_webkit_dev() {
+  # shellcheck disable=SC2086  # the module list splits on purpose
+  pkg-config --exists $WEBKIT_MODULES 2>/dev/null
+}
+
+has_lib() { [[ $LIBS == *$'\t'"$1 ("* ]]; }
+
+check_platform() {
+  local m missing=()
+  setup_need_arch x86_64 aarch64
+  setup_need_cmd curl "apt install curl"
+  setup_need_cmd sha256sum "apt install coreutils"
+  setup_need_cmd tar "apt install tar"
+  setup_need_cmd unzip "apt install unzip"
+  setup_need_cmd cc "apt install build-essential"
+  setup_need_cmd pkg-config "apt install pkg-config"
+  if command -v pkg-config >/dev/null 2>&1; then
+    for m in gtk+-3.0 alsa dbus-1 openssl sqlite3 libbrotlidec zlib; do
+      pkg-config --exists "$m" 2>/dev/null || SETUP_MISSING+=("$m headers: apt install $(debian_package "$m")")
+    done
+    if ! system_has_webkit_dev; then
+      if is_noble; then
+        setup_need_cmd dpkg-deb "apt install dpkg"
+        has_lib libwebkit2gtk-4.1.so.0 || SETUP_MISSING+=("webkit2gtk-4.1: apt install libwebkit2gtk-4.1-0")
+      else
+        for m in $WEBKIT_MODULES; do pkg-config --exists "$m" 2>/dev/null || missing+=("$m"); done
+        SETUP_MISSING+=("the webkit2gtk-4.1 headers: the ones this setup downloads are pinned to Ubuntu 24.04 and this is $(distro_name). The system -dev packages give the pkg-config modules ${missing[*]} instead: apt install $(for m in "${missing[@]}"; do debian_package "$m"; done | tr '\n' ' ' | sed 's/ $//')")
+      fi
+    fi
+  fi
+  has_lib libayatana-appindicator3.so.1 || SETUP_MISSING+=("the tray icon library: apt install libayatana-appindicator3-1")
+  setup_check_platform
+}
+
+step_rust() {
+  export RUSTUP_HOME=$DIR/.toolchain/rustup CARGO_HOME=$DIR/.toolchain/cargo TMPDIR=$DIR/.toolchain/tmp
+  mkdir -p "$TMPDIR"
+  if [ -x .toolchain/cargo/bin/cargo ] && .toolchain/cargo/bin/rustup show active-toolchain; then setup_skip; fi
+  if [ ! -x .toolchain/cargo/bin/cargo ]; then
+    setup_fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$RUST_TARGET/rustup-init" \
+      .toolchain/rustup-init "$RUSTUP_SHA256"
+    chmod +x .toolchain/rustup-init
+    .toolchain/rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+    rm .toolchain/rustup-init
+  fi
+  .toolchain/cargo/bin/rustup toolchain install
+}
+
+step_headers() {
+  local sysroot=$DIR/.toolchain/sysroot libdir name sha_amd64 sha_arm64 sha file link
+  [ ! -f .toolchain/sysroot.done ] || setup_skip
+  if system_has_webkit_dev; then setup_skip "skipped: the system's -dev packages are used"; fi
+  libdir=$sysroot/usr/lib/$TRIPLET
+  rm -rf "$sysroot"
+  while IFS='|' read -r name sha_amd64 sha_arm64; do
+    [ -n "$name" ] || continue
+    if [ "$DEB_ARCH" = amd64 ]; then sha=$sha_amd64; else sha=$sha_arm64; fi
+    file=${name}_$DEB_ARCH.deb
+    setup_fetch "https://launchpad.net/ubuntu/+archive/primary/+files/$file" ".toolchain/debs/$file" "$sha"
+    dpkg-deb -x ".toolchain/debs/$file" "$sysroot"
+  done <<<"$DEBS"
+  # .pc files point into the sysroot. Packages already installed keep resolving to /usr.
+  sed -i "s|^prefix=.*|prefix=$sysroot/usr|" "$libdir"/pkgconfig/*.pc
+  # The unversioned .so links point at the runtime libraries installed on the system.
+  for link in "$libdir"/*.so; do
+    [ ! -L "$link" ] || ln -sfn "/usr/lib/$TRIPLET/$(readlink "$link")" "$link"
+  done
+  rm -rf .toolchain/debs
+  touch .toolchain/sysroot.done
+}
+
+step_onnxruntime() {
+  [ ! -f "vendor/onnxruntime/libonnxruntime.so.$ORT_VERSION" ] || setup_skip
+  setup_fetch "$ORT_WHEEL_URL" vendor/onnxruntime.whl "$ORT_WHEEL_SHA256"
+  mkdir -p vendor/onnxruntime
+  unzip -j -o vendor/onnxruntime.whl "onnxruntime/capi/libonnxruntime.so.$ORT_VERSION" -d vendor/onnxruntime
+  rm vendor/onnxruntime.whl
+}
+
+step_silero() {
+  [ ! -f vendor/silero/silero_vad-6.3.onnx ] || setup_skip
+  setup_fetch "$SILERO_URL" vendor/silero/silero_vad-6.3.onnx "$SILERO_SHA256"
+}
+
+step_build() {
+  local bin=target/release/voicetype before=
+  [ ! -e "$bin" ] || before=$(stat -c %Y "$bin")
+  ./cargo.sh build --release --locked
+  if [ -n "$before" ] && [ "$(stat -c %Y "$bin")" = "$before" ]; then setup_skip "already up to date"; fi
+}
+
+step_llama() {
+  local kind=$1 build=$LLAMA_ARCH-$1 file sha vendor=inference/vendor
+  local name=llama.cpp-$LLAMA_TAG-$build
+  IFS='|' read -r _ file sha < <(grep "^$build|" <<<"$LLAMA_BUILDS")
+  if [ ! -x "$vendor/$name/llama-server" ]; then
+    setup_fetch "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/$file" "$vendor/$file" "$sha"
+    local stage
+    stage=$(mktemp -d "$vendor/.extract-XXXXXX")
+    tar xzf "$vendor/$file" --strip-components=1 -C "$stage"
+    [ -x "$stage/llama-server" ]
+    rm -rf "${vendor:?}/$name"
+    mv "$stage" "$vendor/$name"
+    rm "$vendor/$file"
+  fi
+  if [ "$(readlink "$vendor/$kind")" = "$name" ]; then setup_skip; fi
+  ln -sfn "$name" "$vendor/$kind"
+}
+
+step_speech() {
+  ./run.sh setup --non-interactive --yes "${backend[@]}" >&3 2>&3
+}
+
+step_link() {
+  [ -L "$SETUP_BIN/voicetype" ] || setup_todo "start voicetype with \`voicetype\`; it lives in the tray, and Settings has Start at login"
+  setup_link voicetype "$DIR/run.sh"
+}
+
+uninstall() {
+  setup_step "remove the voicetype command" setup_unlink voicetype
+  if [ -f "$HOME/.config/autostart/voicetype.desktop" ]; then
+    setup_todo "Start at login is still on: turn it off in voicetype's Settings, or delete ~/.config/autostart/voicetype.desktop"
+  fi
+  echo "Kept in $DIR: the toolchain, build, llama.cpp and models (.toolchain target vendor inference/vendor inference/models, about 6.3 GB) and your settings and history (state/)."
+  echo "To delete them: cd $DIR && rm -rf .toolchain target vendor inference/vendor inference/models inference/cache state"
+  setup_finish
+}
+
+main() {
+  local remove=0 build_only=0 a backend=()
+  setup_init voicetype "$DIR"
+  # A test-only override: the os-release file to read instead of /etc/os-release.
+  OS_RELEASE=${SETUP_TEST_OS_RELEASE:-/etc/os-release}
+  while [ $# -gt 0 ]; do
+    a=$1; shift
+    case $a in
+      -h|--help) usage; exit 0 ;;
+      -y|--yes) SETUP_YES=1 ;;
+      --uninstall) remove=1 ;;
+      --build-only) build_only=1 ;;
+      --backend)
+        case ${1:-} in auto|cpu|vulkan) backend=(--backend "$1"); shift ;; *) usage >&2; exit 2 ;; esac ;;
+      *) echo "unknown option: $a (see ./setup --help)" >&2; exit 2 ;;
+    esac
+  done
+  cd "$DIR"
+  if [ $remove = 1 ]; then uninstall; return; fi
+
+  LIBS=$("$(command -v ldconfig || echo /sbin/ldconfig)" -p 2>/dev/null || true)
+  check_platform
+  pick_arch
+  if [ "$build_only" = 1 ]; then
+    setup_confirm "Build Voice Type and both inference runtimes in $DIR?"
+  else
+    setup_confirm "Set up Voice Type in $DIR? A new installation downloads about 2.9 GB including 2.52 GB of speech files."
+  fi
+
+  setup_step "Rust toolchain" step_rust
+  setup_step "build headers" step_headers
+  setup_step "ONNX Runtime" step_onnxruntime
+  setup_step "Silero VAD model" step_silero
+  setup_step "build voicetype" step_build
+  setup_step "llama.cpp CPU" step_llama cpu
+  setup_step "llama.cpp Vulkan" step_llama vulkan
+  if [ "$build_only" = 1 ]; then return; fi
+  setup_step "speech recognition" step_speech
+  setup_step "voicetype command" step_link
+  setup_finish
+}
+
+# Sourcing runs nothing, so a single step can be run by hand.
+[ "${BASH_SOURCE[0]}" != "$0" ] || main "$@"

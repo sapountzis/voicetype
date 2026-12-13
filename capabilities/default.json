@@ -1,0 +1,5 @@
+{
+  "identifier": "default",
+  "windows": ["main", "indicator"],
+  "permissions": ["core:default", "clipboard-manager:allow-write-text"]
+}

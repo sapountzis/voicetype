@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Voice Type
+Comment=Dictate offline with a global hotkey
+Exec=voicetype
+Icon=voicetype
+Terminal=false
+Categories=AudioVideo;Audio;Accessibility;
+StartupNotify=true

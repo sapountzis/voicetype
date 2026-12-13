@@ -1,0 +1,18 @@
+# inference: downloaded llama.cpp build, models and caches (recreated by setup)
+/inference/vendor/
+/inference/models/
+/inference/cache/
+
+# app: toolchain, build output, pinned runtime downloads (recreated by setup)
+/.toolchain/
+/target/
+/vendor/
+
+# Tauri: schemas regenerated on every build
+/gen/
+
+# Local settings, dictation history, recordings and logs
+/state/
+
+# Private notes, design files and draft assets
+/.local/

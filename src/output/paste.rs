@@ -1,0 +1,130 @@
+use std::time::Duration;
+
+use async_trait::async_trait;
+use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+use tauri::image::Image;
+use tauri::{AppHandle, Runtime};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+
+use super::x11;
+use crate::dictation::ports::{Target, TextOutput};
+
+/// Window classes that paste with Ctrl+Shift+V.
+const TERMINALS: &[&str] = &[
+    "gnome-terminal", "gnome-terminal-server", "xterm", "uxterm", "urxvt", "konsole", "kitty", "alacritty",
+    "tilix", "terminator", "xfce4-terminal", "mate-terminal", "lxterminal", "qterminal", "terminology",
+    "sakura", "guake", "tilda", "foot", "st-256color", "wezterm", "org.wezfurlong.wezterm", "ghostty",
+    "com.mitchellh.ghostty",
+];
+
+/// Time for the target to read the clipboard before it is restored.
+const PASTE_WAIT: Duration = Duration::from_millis(250);
+
+#[derive(Debug, PartialEq)]
+enum Shortcut {
+    CtrlV,
+    CtrlShiftV,
+}
+
+fn shortcut(class: &str) -> Shortcut {
+    if TERMINALS.iter().any(|t| t.eq_ignore_ascii_case(class)) { Shortcut::CtrlShiftV } else { Shortcut::CtrlV }
+}
+
+pub struct Paste<R: Runtime> {
+    pub app: AppHandle<R>,
+}
+
+#[async_trait]
+impl<R: Runtime> TextOutput for Paste<R> {
+    async fn capture_target(&self) -> Target {
+        match tokio::task::spawn_blocking(x11::active_window).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "no active window");
+                Target::default()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "active window lookup panicked");
+                Target::default()
+            }
+        }
+    }
+
+    async fn deliver(&self, text: &str, target: &Target) -> anyhow::Result<()> {
+        let (app, text, target) = (self.app.clone(), text.to_string(), target.clone());
+        tokio::task::spawn_blocking(move || deliver(&app, &text, &target)).await?
+    }
+
+    async fn copy(&self, text: &str) -> anyhow::Result<()> {
+        Ok(self.app.clipboard().write_text(text)?)
+    }
+}
+
+enum Saved {
+    Text(String),
+    Image(Vec<u8>, u32, u32),
+    Nothing,
+}
+
+fn deliver<R: Runtime>(app: &AppHandle<R>, text: &str, target: &Target) -> anyhow::Result<()> {
+    x11::wait_for_key_release()?;
+    let clipboard = app.clipboard();
+    let saved = match (clipboard.read_text(), clipboard.read_image()) {
+        (Ok(t), _) => Saved::Text(t),
+        (_, Ok(i)) => Saved::Image(i.rgba().to_vec(), i.width(), i.height()),
+        _ => Saved::Nothing,
+    };
+    clipboard.write_text(text)?;
+    let pasted = x11::activate(target.window).and_then(|()| {
+        let keys = shortcut(&target.class);
+        // Give the terminal time to enable Paste after the clipboard owner changes.
+        if keys == Shortcut::CtrlShiftV {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        press(keys)
+    });
+    std::thread::sleep(PASTE_WAIT);
+    let restored = match saved {
+        Saved::Text(t) => clipboard.write_text(t),
+        Saved::Image(rgba, w, h) => clipboard.write_image(&Image::new_owned(rgba, w, h)),
+        Saved::Nothing => clipboard.clear(),
+    };
+    if let Err(e) = restored {
+        tracing::warn!(error = %e, "restoring the clipboard failed");
+    }
+    tracing::info!(class = %target.class, shortcut = ?shortcut(&target.class), ok = pasted.is_ok(), "paste");
+    pasted
+}
+
+fn press(shortcut: Shortcut) -> anyhow::Result<()> {
+    let mut keys = Enigo::new(&Settings::default())?;
+    keys.key(Key::Control, Direction::Press)?;
+    if shortcut == Shortcut::CtrlShiftV {
+        keys.key(Key::Shift, Direction::Press)?;
+    }
+    keys.key(Key::Unicode('v'), Direction::Click)?;
+    if shortcut == Shortcut::CtrlShiftV {
+        keys.key(Key::Shift, Direction::Release)?;
+    }
+    keys.key(Key::Control, Direction::Release)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminals_paste_with_ctrl_shift_v() {
+        assert_eq!(shortcut("Gnome-terminal"), Shortcut::CtrlShiftV);
+        assert_eq!(shortcut("kitty"), Shortcut::CtrlShiftV);
+        assert_eq!(shortcut("Alacritty"), Shortcut::CtrlShiftV);
+    }
+
+    #[test]
+    fn everything_else_pastes_with_ctrl_v() {
+        assert_eq!(shortcut("Brave-browser"), Shortcut::CtrlV);
+        assert_eq!(shortcut("Code"), Shortcut::CtrlV);
+        assert_eq!(shortcut(""), Shortcut::CtrlV);
+    }
+}

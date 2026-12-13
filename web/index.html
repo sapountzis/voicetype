@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>voicetype</title>
+<link rel="stylesheet" href="main.css">
+</head>
+<body>
+  <svg width="0" height="0" class="defs" aria-hidden="true">
+    <symbol id="mark" viewBox="1.5 1.5 21 21">
+      <rect x="3" y="9.4" width="3.2" height="5.2" rx="1.6"/>
+      <rect x="8.1" y="6" width="3.2" height="12" rx="1.6"/>
+      <g style="fill: var(--accent-strong)">
+        <rect x="15.4" y="3" width="3.2" height="18" rx="1.6"/>
+        <rect x="13" y="3" width="8" height="2.8" rx="1.4"/>
+        <rect x="13" y="18.2" width="8" height="2.8" rx="1.4"/>
+      </g>
+    </symbol>
+  </svg>
+
+  <div id="workspace" inert>
+  <header class="toolbar">
+    <div class="brand"><svg class="mark" aria-hidden="true"><use href="#mark"/></svg>voicetype</div>
+    <div class="seg" role="tablist">
+      <button id="tab-history" class="on" role="tab">History</button>
+      <button id="tab-settings" role="tab">Settings</button>
+    </div>
+    <button id="retry" class="btn" disabled>Retry last</button>
+  </header>
+
+  <main id="history" class="body">
+    <nav id="list" class="list" tabindex="0"></nav>
+    <section id="detail" class="detail">
+      <div id="meta" class="meta"></div>
+      <div id="full" class="full"></div>
+      <div class="actions">
+        <button id="copy" class="btn primary">Copy</button>
+        <button id="delete" class="btn">Delete</button>
+      </div>
+    </section>
+    <div id="empty" class="empty">
+      <svg class="mark" aria-hidden="true"><use href="#mark"/></svg>
+      <p>Nothing yet.</p>
+      <p class="sub">Press <span class="hk"></span> anywhere and start talking.</p>
+    </div>
+  </main>
+
+  <main id="settings" class="settings" hidden>
+    <div class="row">
+      <label for="hotkey">Hotkey</label>
+      <div>
+        <button id="hotkey" class="field"></button>
+        <p id="hotkey-note" class="hint">Starts and stops dictation anywhere.</p>
+      </div>
+    </div>
+    <div class="row">
+      <label for="vocabulary">Vocabulary</label>
+      <div>
+        <textarea id="vocabulary" spellcheck="false" rows="10"></textarea>
+        <p class="hint"><span>One word or name per line.</span> <span id="terms"></span> <span id="saved" class="saved"></span></p>
+        <p id="vocab-next" class="hint" hidden>Used from the next dictation.</p>
+      </div>
+    </div>
+    <div class="row">
+      <label for="login">Start at login</label>
+      <div><input id="login" type="checkbox" class="switch"></div>
+    </div>
+  </main>
+
+  <footer id="statusbar" class="status">
+    <span class="sdot"></span><span id="status"></span>
+    <span class="spacer"></span>
+    <span class="hk"></span><span>to dictate</span>
+  </footer>
+  </div>
+  <section id="welcome" aria-labelledby="welcome-title">
+    <div class="onboarding">
+      <svg class="mark" aria-hidden="true"><use href="#mark"/></svg>
+      <h1 id="welcome-title">Welcome to Voice Type</h1>
+      <p id="intro">Speak in any app. Your audio and text stay on this computer.</p>
+      <div id="checks" hidden>
+        <dl>
+          <dt>Microphone</dt><dd id="mic"></dd>
+          <dt>Speech recognition</dt><dd id="engine"></dd>
+          <dt>Available space</dt><dd id="space"></dd>
+        </dl>
+        <details id="advanced">
+          <summary>Advanced options</summary>
+          <label>Processing
+            <select id="backend">
+              <option value="auto">Automatic</option>
+              <option value="cpu">CPU</option>
+              <option value="vulkan">Vulkan</option>
+            </select>
+          </label>
+          <label>Model folder<input type="text" id="model-folder" spellcheck="false"></label>
+          <small>Use an existing collection or choose a new folder. Verified files are reused.</small>
+        </details>
+      </div>
+      <progress hidden id="transfer"></progress>
+      <div id="practice" hidden>
+        <textarea id="sample" rows="3" placeholder="Your first dictation will appear here" aria-label="Practice dictation"></textarea>
+        <label><input type="checkbox" id="autostart"> Start Voice Type at login</label>
+      </div>
+      <p id="feedback" role="status"></p>
+      <button id="proceed" class="btn primary" disabled>Checking your system…</button>
+    </div>
+  </section>
+  <script type="module" src="welcome.js"></script>
+</body>
+</html>
