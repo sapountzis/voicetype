@@ -1,12 +1,49 @@
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use tokio::sync::mpsc;
 
 use crate::dictation::ports::{AudioSource, FRAME_LEN, Frame, Recording, SAMPLE_RATE};
+
+/// Play independently of the indicator, which can process queued events after recording ends.
+pub fn recording_sound(start: bool) {
+    let requested = Instant::now();
+    tokio::task::spawn_blocking(move || {
+        let Some(device) = cpal::default_host().default_output_device() else { return };
+        let config = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Fixed(1024) };
+        let (first, second) = if start { (660.0, 880.0) } else { (880.0, 660.0) };
+        let mut frame = 0;
+        let stream = device.build_output_stream::<f32, _, _>(
+            config,
+            move |data, _| {
+                for stereo in data.chunks_exact_mut(2) {
+                    let t = frame as f32 / 48_000.0;
+                    stereo.fill(note(first, t) + note(second, t - 0.06));
+                    frame += 1;
+                }
+            },
+            |_| {},
+            None,
+        );
+        let Ok(stream) = stream else { return };
+        if requested.elapsed() < Duration::from_millis(150) && stream.play().is_ok() {
+            // Keep the stream alive for the 160 ms chime and the output buffers.
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+fn note(hz: f32, t: f32) -> f32 {
+    if !(0.0..0.1).contains(&t) {
+        return 0.0;
+    }
+    let gain = if t < 0.01 { 12.0 * t } else { 0.12 * (0.0001_f32 / 0.12).powf((t - 0.01) / 0.08) };
+    gain * (std::f32::consts::TAU * hz * t).sin()
+}
 
 const SPEC: WavSpec = WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32, sample_format: SampleFormat::Float };
 

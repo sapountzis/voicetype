@@ -58,10 +58,6 @@ function showPhase(cancelled) {
 function onPhase(p) {
   const prev = phase;
   phase = p;
-  if (prev !== null) {
-    if (p === "Recording" && prev !== "Recording") sound(true);
-    if (prev === "Recording" && p !== "Recording") sound(false);
-  }
   if (noticeTimer) return; // the notice finishes first
   const running = (x) => x === "Recording" || x === "Transcribing";
   if (running(p) && running(prev) && p === prev) return;
@@ -172,24 +168,6 @@ function draw(now, mode) {
     ctx.roundRect(x0 + k * PITCH, (h - size) / 2, BAR, size, BAR / 2);
     ctx.fill();
   }
-}
-
-let audio = null;
-function sound(up) {
-  audio ??= new AudioContext();
-  const notes = up ? [660, 880] : [880, 660];
-  notes.forEach((f, i) => {
-    const t = audio.currentTime + i * 0.06;
-    const osc = audio.createOscillator(), gain = audio.createGain();
-    osc.type = "sine";
-    osc.frequency.value = f;
-    gain.gain.setValueAtTime(0, t);
-    gain.gain.linearRampToValueAtTime(0.12, t + 0.01);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
-    osc.connect(gain).connect(audio.destination);
-    osc.start(t);
-    osc.stop(t + 0.1);
-  });
 }
 
 $("x").addEventListener("mousedown", (e) => e.preventDefault());

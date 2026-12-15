@@ -88,7 +88,14 @@ xdotool key ctrl+s; sleep 1
 if grep -qi 'fellow Americans' "$D/target.txt"; then echo "ok    editor received speech"; else echo "FAIL  editor text"; failed=1; fi
 if esc_free; then echo "ok    Esc is free after a dictation"; else echo "FAIL  Esc is free after a dictation"; failed=1; fi
 
-xdotool key ctrl+space; sleep 1; xdotool key Escape; sleep 1
+# Both cues must play even when the indicator can't process phase events.
+mapfile -t views < <(pgrep -P "$APP_PID" -f WebKitWebProcess)
+kill -STOP "${views[@]}" || failed=1
+xdotool key ctrl+space; sleep 1
+before_cancel=$(stat -c %s "$D/speaker.wav")
+xdotool key Escape; sleep 1
+before_resume=$(stat -c %s "$D/speaker.wav")
+kill -CONT "${views[@]}" || failed=1
 check "Esc cancels" 'before=Recording command=Cancel after=Idle'
 
 /usr/libexec/gnome-terminal-server --app-id local.voicetype.test >/dev/null 2>&1 &
@@ -131,7 +138,7 @@ kill -TERM "$APP_PID"; sleep 6
 if [ -n "$SERVER_PID" ] && ! kill -0 "$APP_PID" 2>/dev/null && ! kill -0 "$SERVER_PID" 2>/dev/null; then echo "ok    quit stops the server"; else echo "FAIL  quit stops the server"; failed=1; fi
 kill $RECORDER; wait $RECORDER
 # four dictations: each start sound rises (660 then 880 Hz) and each stop sound falls
-if python3 -I - "$D/speaker.wav" <<'PY'; then echo "ok    start and stop sounds"; else echo "FAIL  start and stop sounds"; failed=1; fi
+if python3 -I - "$D/speaker.wav" "$before_cancel" "$before_resume" <<'PY'; then echo "ok    start and stop sounds"; else echo "FAIL  start and stop sounds"; failed=1; fi
 import array, math, sys, wave
 w = wave.open(sys.argv[1]); a = array.array("h"); a.frombytes(w.readframes(w.getnframes()))
 def power(x, f):  # Goertzel at 16 kHz
@@ -152,7 +159,9 @@ for e in events:
     down = power(head, 880) > power(head, 660) and power(tail, 660) > power(tail, 880)
     shapes.append("up" if up else "down" if down else "?")
 print("      sounds heard:", " ".join(shapes))
-sys.exit(0 if shapes == ["up", "down"] * 4 else 1)
+if shapes != ["up", "down"] * 4: sys.exit(1)
+before_cancel, before_resume = (int(size) // w.getsampwidth() for size in sys.argv[2:])
+sys.exit(0 if events[2][-1] < before_cancel < events[3][-1] < before_resume else 1)
 PY
 pkill -P $$; kill $XVFB
 exit $failed

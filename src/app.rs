@@ -10,7 +10,7 @@ use tracing_subscriber::filter::Targets;
 use tracing_subscriber::{fmt, prelude::*};
 
 use crate::asr::Asr;
-use crate::audio::{LastRecording, Microphone};
+use crate::audio::{LastRecording, Microphone, recording_sound};
 use crate::autostart::Autostart;
 use crate::config::{Paths, Settings};
 use crate::dictation::ports::{Command, Notice, Phase, Voice};
@@ -244,6 +244,7 @@ async fn forward(
     mut voice: watch::Receiver<Voice>,
 ) {
     let mut last_voice = Instant::now();
+    let mut recording = false;
     loop {
         tokio::select! {
             biased;
@@ -253,6 +254,10 @@ async fn forward(
             }
             Ok(()) = phase.changed() => {
                 let p = *phase.borrow_and_update();
+                if recording != (p == Phase::Recording) {
+                    recording = p == Phase::Recording;
+                    recording_sound(recording);
+                }
                 if matches!(p, Phase::Recording | Phase::Transcribing) {
                     indicator::show(&app);
                 }
