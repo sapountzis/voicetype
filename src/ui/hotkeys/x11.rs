@@ -125,7 +125,7 @@ fn listen(conn: &RustConnection, grabs: &Mutex<HashMap<Action, Grab>>, on_press:
     loop {
         let event = match conn.wait_for_event() {
             Ok(event) => event,
-            Err(e) => return tracing::warn!(error = %e, "global keys stopped"),
+            Err(_) => return tracing::error!(event = "hotkey.listener_stopped"),
         };
         let pressed: Vec<Action> = {
             let mut grabs = grabs.lock().unwrap();

@@ -261,7 +261,7 @@ async fn ctrl_space_while_transcribing_is_ignored() {
     app.send(Command::Toggle);
     app.wait(Phase::Transcribing).await;
     app.send(Command::Toggle);
-    app.send(Command::Retry);
+    app.send(Command::Retry(RetrySource::History));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(*app.phase.borrow(), Phase::Transcribing);
     gate.notify_one();
@@ -274,7 +274,7 @@ async fn esc_while_recording_cancels_silently() {
     let mut app = App::ready().await;
     app.send(Command::Toggle);
     app.wait(Phase::Recording).await;
-    app.send(Command::Cancel);
+    app.send(Command::Cancel(CancelSource::Hotkey));
     app.wait(Phase::Idle).await;
     app.settle_silent().await;
     assert!(app.saved().is_empty());
@@ -290,7 +290,7 @@ async fn esc_while_transcribing_drops_the_late_result() {
     app.send(Command::Toggle);
     app.send(Command::Toggle);
     app.wait(Phase::Transcribing).await;
-    app.send(Command::Cancel);
+    app.send(Command::Cancel(CancelSource::Hotkey));
     app.wait(Phase::Idle).await;
     gate.notify_one();
     app.settle_silent().await;
@@ -435,7 +435,7 @@ async fn restart_server_in_any_phase_cancels_and_asks_server_rs() {
 #[tokio::test]
 async fn retry_transcribes_the_last_recording_and_copies() {
     let mut app = Setup { last: FakeAudio { frames: Some(speech(30)), end: End::Close }, ..Default::default() }.ready_app().await;
-    app.send(Command::Retry);
+    app.send(Command::Retry(RetrySource::History));
     assert_eq!(app.notice().await, info("Copied"));
     app.wait(Phase::Idle).await;
     assert_eq!(app.output.copied.lock().unwrap().clone(), ["hello world"]);
@@ -446,7 +446,7 @@ async fn retry_transcribes_the_last_recording_and_copies() {
 #[tokio::test]
 async fn retry_without_a_recording_says_nothing_to_retry() {
     let mut app = App::ready().await;
-    app.send(Command::Retry);
+    app.send(Command::Retry(RetrySource::History));
     assert_eq!(app.notice().await, info("Nothing to retry"));
     assert_eq!(*app.phase.borrow(), Phase::Idle);
 }
@@ -456,7 +456,42 @@ async fn retry_outside_idle_is_ignored() {
     let mut app = Setup { last: FakeAudio { frames: Some(speech(30)), end: End::Close }, ..Default::default() }.ready_app().await;
     app.send(Command::Toggle);
     app.wait(Phase::Recording).await;
-    app.send(Command::Retry);
+    app.send(Command::Retry(RetrySource::History));
     app.settle_silent().await;
     assert_eq!(*app.phase.borrow(), Phase::Recording);
+}
+
+#[tokio::test]
+async fn diagnostics_link_attempts_and_exclude_input_even_at_trace_level() {
+    // Parallel controllers share tracing callsites. Give the other threads an explicit
+    // subscriber so their first use of a callsite cannot disable it for this test.
+    tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::new()).unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let sub = tracing_subscriber::fmt().with_ansi(false).with_max_level(tracing::Level::TRACE)
+        .with_writer(file.reopen().unwrap()).finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    let mut app = App::ready().await;
+    app.send(Command::Toggle);
+    app.wait(Phase::Recording).await;
+    app.send(Command::Cancel(CancelSource::Indicator));
+    app.wait(Phase::Idle).await;
+    app.send(Command::Toggle);
+    app.wait(Phase::Recording).await;
+    app.send(Command::Transcribed { session: 1, result: Ok(Dictation { text: "private".into(), duration: Duration::ZERO }) });
+    app.send(Command::Toggle);
+    app.wait(Phase::Idle).await;
+    app.transcriber.replies.lock().unwrap().push_back(Err(TranscribeError::Failed(anyhow::anyhow!("/home/private"))));
+    app.send(Command::Toggle);
+    app.wait(Phase::Recording).await;
+    app.send(Command::Toggle);
+    app.wait(Phase::Idle).await;
+
+    let log = std::fs::read_to_string(file.path()).unwrap();
+    for (id, event) in [(1, "cancelled"), (1, "stale_result"), (2, "transcription.piece"), (2, "delivered"), (3, "transcription.failed")] {
+        assert!(log.lines().any(|l| l.contains(&format!("session={id}")) && l.contains(event)), "missing {id} {event}");
+    }
+    assert_eq!(log.matches("dictation.finished").count(), 3);
+    for secret in ["private", "hello world", "Gedit", "Tauri", "Silero"] {
+        assert!(!log.contains(secret));
+    }
 }

@@ -40,11 +40,17 @@ pub fn show<R: Runtime>(app: &AppHandle<R>) {
         let y = pos.y as f64 + size.height as f64 - (HEIGHT + BOTTOM) * scale;
         let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
     }
-    let _ = window.show();
+    match window.show() {
+        Ok(()) => tracing::debug!(event = "ui.show", window = LABEL),
+        Err(_) => tracing::warn!(event = "ui.show_failed", window = LABEL),
+    }
 }
 
 pub fn hide<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window(LABEL) {
-        let _ = w.hide();
+        match w.hide() {
+            Ok(()) => tracing::debug!(event = "ui.hide", window = LABEL),
+            Err(_) => tracing::warn!(event = "ui.hide_failed", window = LABEL),
+        }
     }
 }

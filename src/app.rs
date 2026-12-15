@@ -5,15 +5,13 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent, Wry};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::{Level, error, info};
-use tracing_subscriber::filter::Targets;
-use tracing_subscriber::{fmt, prelude::*};
+use tracing::{debug, error, info, warn};
 
 use crate::asr::Asr;
 use crate::audio::{LastRecording, Microphone, recording_sound};
 use crate::autostart::Autostart;
 use crate::config::{Paths, Settings};
-use crate::dictation::ports::{Command, Notice, Phase, Voice};
+use crate::dictation::ports::{CancelSource, Command, Notice, Phase, RetrySource, Voice};
 use crate::dictation::{Channels, Controller, Deps, segmenter};
 use crate::history::History;
 use crate::output::paste::Paste;
@@ -34,17 +32,29 @@ struct ServerTask {
     task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
-pub fn run(paths: Paths) -> anyhow::Result<()> {
-    let report = provision::inspect(&paths, &Options::load(&paths)?, false)?;
-    std::fs::create_dir_all(&paths.logs)?;
-    let (log, _log_guard) = tracing_appender::non_blocking(tracing_appender::rolling::never(&paths.logs, "voicetype.log"));
-    // our lines at info, other crates (ort, tao, webkit glue) only at warn
-    let filter = Targets::new().with_target("voicetype", Level::INFO).with_default(Level::WARN);
-    tracing_subscriber::registry().with(fmt::layer().with_writer(log).with_ansi(false)).with(filter).init();
-    info!("voicetype starting");
+pub fn run(paths: Paths) -> anyhow::Result<i32> {
+    let (_guard, dropped) = crate::diagnostics::init(&paths);
+    info!(event = "app.started", version = env!("CARGO_PKG_VERSION"), arch = std::env::consts::ARCH, portable = paths.portable.is_some());
+    let result = desktop(paths);
+    info!(event = "app.stopped", exit_code = result.as_ref().ok(), dropped_lines = dropped.dropped_lines());
+    result
+}
 
+fn inspect(paths: &Paths) -> anyhow::Result<(Report, Options)> {
+    let options = Options::load(paths).inspect_err(|e| error!(event = "runtime.options_failed", reason = %crate::diagnostics::reason(e)))?;
+    let report = provision::inspect(paths, &options, false).inspect_err(|_| error!(event = "runtime.inspect_failed"))?;
+    info!(event = "runtime.checked", status = report.status, backend = report.backend.name(),
+        desktop = report.desktop_session, issues = report.issues.len());
+    Ok((report, options))
+}
+
+fn desktop(paths: Paths) -> anyhow::Result<i32> {
+    let (report, options) = inspect(&paths)?;
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| open_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            info!(event = "app.reactivated");
+            open_main(app);
+        }))
         .plugin(
             tauri_plugin_window_state::Builder::new()
                 .with_state_flags(StateFlags::SIZE)
@@ -55,6 +65,7 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
         .manage(paths.clone())
         .manage(Mutex::new(CancellationToken::new()))
         .invoke_handler(tauri::generate_handler![
+            crate::ui::diagnostics::report_ui,
             setup_info,
             prepare_speech,
             pause_setup,
@@ -75,7 +86,7 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
         ])
         .setup(move |app| {
             if report.status == "ready" && report.desktop_session != "wayland" {
-                setup(app.handle(), paths.clone(), report)?;
+                setup(app.handle(), paths.clone(), report, options.backend)?;
             } else {
                 open_main(app.handle());
             }
@@ -87,32 +98,33 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
                 && window.try_state::<ServerTask>().is_some()
             {
                 api.prevent_close();
-                let _ = window.hide();
+                if window.hide().is_err() { warn!(event = "ui.hide_failed", window = "main"); }
             }
         })
-        .build(tauri::generate_context!())?;
+        .build(tauri::generate_context!())
+        .inspect_err(|_| error!(event = "app.build_failed"))?;
 
-    app.run(|app, event| {
+    Ok(app.run_return(|app, event| {
         if let RunEvent::Exit = event {
             app.state::<Mutex<CancellationToken>>().lock().unwrap().cancel();
             let Some(server) = app.try_state::<ServerTask>() else { return };
             server.shutdown.cancel();
-            if let Some(task) = server.task.lock().unwrap().take() {
-                let _ = tauri::async_runtime::block_on(task);
+            if let Some(task) = server.task.lock().unwrap().take()
+                && tauri::async_runtime::block_on(task).is_err()
+            {
+                error!(event = "server.join_failed");
             }
-            info!("voicetype stopped");
         }
-    });
-    Ok(())
+    }))
 }
 
 #[tauri::command]
 fn setup_info(app: AppHandle<Wry>, paths: tauri::State<Paths>) -> Result<Option<(Report, Options, bool)>, String> {
     use cpal::traits::HostTrait;
     if app.try_state::<ServerTask>().is_some() { return Ok(None); }
-    let options = Options::load(&paths).map_err(|e| e.to_string())?;
-    let report = provision::inspect(&paths, &options, false).map_err(|e| e.to_string())?;
+    let (report, options) = inspect(&paths).map_err(|e| e.to_string())?;
     let mic = cpal::default_host().default_input_device().is_some();
+    info!(event = "setup.checked", microphone = mic);
     Ok(Some((report, options, mic)))
 }
 
@@ -122,10 +134,23 @@ async fn prepare_speech(app: AppHandle<Wry>, options: Options) -> Result<(), Str
     let cancel = CancellationToken::new();
     *app.state::<Mutex<CancellationToken>>().lock().unwrap() = cancel.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        provision::prepare(&app.state::<Paths>(), &options, true, &cancel, |progress| {
+        let started = Instant::now();
+        let stage = std::cell::Cell::new("starting");
+        let result = provision::prepare(&app.state::<Paths>(), &options, true, &cancel, |progress| {
+            if stage.replace(progress.stage) != progress.stage {
+                info!(event = "setup.progress", stage = progress.stage);
+            }
             let _ = app.emit_to("main", "setup-progress", progress);
-        }).map(|_| ()).map_err(|e| format!("{e:#}"))
-    }).await.map_err(|e| e.to_string())?
+        });
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let stage = stage.get();
+        match &result {
+            Ok(_) => info!(event = "setup.completed", elapsed_ms),
+            Err(_) if cancel.is_cancelled() => info!(event = "setup.paused", stage, elapsed_ms),
+            Err(e) => error!(event = "setup.failed", stage, elapsed_ms, reason = %crate::diagnostics::reason(e)),
+        }
+        result.map(|_| ()).map_err(|e| format!("{e:#}"))
+    }).await.inspect_err(|_| error!(event = "setup.worker_failed")).map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -136,26 +161,30 @@ fn pause_setup(app: AppHandle<Wry>) {
 #[tauri::command]
 fn start_desktop(app: AppHandle<Wry>, paths: tauri::State<Paths>) -> Result<(), String> {
     if app.try_state::<ServerTask>().is_some() { return Ok(()); }
-    let options = Options::load(&paths).map_err(|e| e.to_string())?;
-    let report = provision::inspect(&paths, &options, false).map_err(|e| e.to_string())?;
+    let (report, options) = inspect(&paths).map_err(|e| e.to_string())?;
     if report.status != "ready" { return Err("Setup is incomplete".into()); }
-    setup(&app, paths.inner().clone(), report).map_err(|e| format!("{e:#}"))
+    setup(&app, paths.inner().clone(), report, options.backend).map_err(|e| format!("{e:#}"))
 }
 
-fn setup(app: &AppHandle<Wry>, paths: Paths, report: Report) -> anyhow::Result<()> {
-    std::fs::create_dir_all(paths.settings.parent().unwrap())?;
-    std::fs::create_dir_all(paths.history.parent().unwrap())?;
-    std::fs::create_dir_all(&paths.tray)?;
-    let vad = segmenter::silero(&paths.resources.join(ONNX), &paths.resources.join(SILERO))?;
-    let history = Arc::new(Mutex::new(History::open(&paths.history)?));
+fn initialize<T, E>(stage: &'static str, result: Result<T, E>) -> Result<T, E> {
+    result.inspect_err(|_| error!(event = "desktop.init_failed", stage))
+}
+
+fn setup(app: &AppHandle<Wry>, paths: Paths, report: Report, requested: Backend) -> anyhow::Result<()> {
+    let started = Instant::now();
+    initialize("settings_dir", std::fs::create_dir_all(paths.settings.parent().unwrap()))?;
+    initialize("history_dir", std::fs::create_dir_all(paths.history.parent().unwrap()))?;
+    initialize("tray_dir", std::fs::create_dir_all(&paths.tray))?;
+    let vad = initialize("vad", segmenter::silero(&paths.resources.join(ONNX), &paths.resources.join(SILERO)))?;
+    let history = Arc::new(Mutex::new(initialize("history", History::open(&paths.history))?));
     {
         let app = app.clone();
         history.lock().unwrap().on_change(move || {
-            let _ = app.emit_to("main", "history-changed", ());
+            if app.emit_to("main", "history-changed", ()).is_err() { warn!(event = "ui.emit_failed", channel = "history"); }
         });
     }
 
-    let address = std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.to_string();
+    let address = initialize("bind", std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|s| s.local_addr()))?.to_string();
     let (controller, channels) = Controller::new(Deps {
         microphone: Arc::new(Microphone { path: paths.last_recording.clone() }),
         last_recording: Arc::new(LastRecording { path: paths.last_recording.clone() }),
@@ -168,38 +197,40 @@ fn setup(app: &AppHandle<Wry>, paths: Paths, report: Report) -> anyhow::Result<(
     let Channels { commands, phase, voice, notices, server } = channels;
 
     let settings = Settings::load(&paths.settings).unwrap_or_else(|e| {
-        error!(error = %e, "settings.toml unreadable, using defaults");
+        warn!(event = "settings.read_failed", fallback = "defaults", reason = %crate::diagnostics::reason(&e));
         Settings::default()
     });
-    let keys = GlobalKeys::connect(None, {
+    let keys = initialize("hotkeys", GlobalKeys::connect(None, {
         let commands = commands.clone();
         move |key| {
             let command = match key {
                 hotkeys::Action::Dictation => Command::Toggle,
-                hotkeys::Action::Cancel => Command::Cancel,
+                hotkeys::Action::Cancel => Command::Cancel(CancelSource::Hotkey),
             };
-            let _ = commands.send(command);
+            debug!(event = "hotkey.pressed", action = ?key);
+            if commands.send(command).is_err() { error!(event = "command.send_failed", source = "hotkey"); }
         }
-    })?;
+    }))?;
     let hotkey_error = hotkeys::register(&keys, &settings.hotkey).err();
+    let launcher = initialize("launcher", paths.launcher())?;
     app.manage(AppState {
         commands: commands.clone(),
         phase: phase.clone(),
         history,
-        autostart: Autostart::new(&paths.launcher()?)?,
+        autostart: initialize("autostart", Autostart::new(&launcher))?,
         settings: Mutex::new(settings),
         hotkey_error: Mutex::new(hotkey_error),
         keys,
         paths: paths.clone(),
     });
 
-    indicator::create(app)?;
-    let tray = Tray::create(app, &paths.tray, {
+    initialize("indicator", indicator::create(app))?;
+    let tray = initialize("tray", Tray::create(app, &paths.tray, {
         let commands = commands.clone();
         move |app, action| match action {
             Action::Open => open_main(app),
             Action::Retry => {
-                let _ = commands.send(Command::Retry);
+                let _ = commands.send(Command::Retry(RetrySource::Tray));
             }
             Action::RestartServer => {
                 let _ = commands.send(Command::RestartServer);
@@ -209,7 +240,7 @@ fn setup(app: &AppHandle<Wry>, paths: Paths, report: Report) -> anyhow::Result<(
                 app.exit(0);
             }
         }
-    })?;
+    }))?;
 
     tauri::async_runtime::spawn(controller.run());
     tauri::async_runtime::spawn(forward(app.clone(), tray, notices, phase, voice));
@@ -221,9 +252,8 @@ fn setup(app: &AppHandle<Wry>, paths: Paths, report: Report) -> anyhow::Result<(
             models: report.models_dir,
             cache: paths.cache.clone(),
             backend: report.backend,
-            fallback: report.backend == Backend::Vulkan && Options::load(&paths)?.backend == Backend::Auto,
+            fallback: report.backend == Backend::Vulkan && requested == Backend::Auto,
             address,
-            log: paths.logs.join("server.log"),
             load_timeout: SERVER_LOAD_TIMEOUT,
             poll: Duration::from_millis(500),
         },
@@ -232,6 +262,7 @@ fn setup(app: &AppHandle<Wry>, paths: Paths, report: Report) -> anyhow::Result<(
         shutdown.clone(),
     ));
     app.manage(ServerTask { shutdown, task: Mutex::new(Some(task)) });
+    info!(event = "desktop.initialized", elapsed_ms = started.elapsed().as_millis() as u64);
     Ok(())
 }
 
@@ -245,12 +276,13 @@ async fn forward(
 ) {
     let mut last_voice = Instant::now();
     let mut recording = false;
+    let mut voice_failed = false;
     loop {
         tokio::select! {
             biased;
             Some(notice) = notices.recv() => {
                 indicator::show(&app);
-                let _ = app.emit_to(indicator::LABEL, "notice", &notice);
+                if app.emit_to(indicator::LABEL, "notice", &notice).is_err() { warn!(event = "ui.emit_failed", channel = "notice"); }
             }
             Ok(()) = phase.changed() => {
                 let p = *phase.borrow_and_update();
@@ -263,13 +295,16 @@ async fn forward(
                 }
                 tray.show(p);
                 hotkeys::follow_phase(&app.state::<AppState>().keys, p);
-                let _ = app.emit("phase", p);
+                if app.emit("phase", p).is_err() { warn!(event = "ui.emit_failed", channel = "phase"); }
             }
             Ok(()) = voice.changed() => {
                 tokio::time::sleep_until((last_voice + VOICE_INTERVAL).into()).await;
                 last_voice = Instant::now();
                 let v = *voice.borrow_and_update();
-                let _ = app.emit_to(indicator::LABEL, "voice", v);
+                if app.emit_to(indicator::LABEL, "voice", v).is_err() && !voice_failed {
+                    warn!(event = "ui.emit_failed", channel = "voice");
+                    voice_failed = true;
+                }
             }
             else => break,
         }
@@ -278,7 +313,8 @@ async fn forward(
 
 fn open_main(app: &AppHandle<Wry>) {
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
+        debug!(event = "ui.show", window = "main");
+        if w.show().is_err() { warn!(event = "ui.show_failed", window = "main"); }
         let _ = w.unminimize();
         let _ = w.set_focus();
     }

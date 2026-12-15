@@ -69,6 +69,31 @@ JSON goes to stdout. Exit zero means the command succeeded. A dry run may succee
 
 For a portable copy or source checkout, replace `voicetype` with `./run.sh` in the commands above.
 
+### Desktop diagnostics
+
+The desktop app writes one line per event. It keeps up to seven daily files in a private directory. Dates and timestamps use UTC.
+
+- Standard installations use `${XDG_STATE_HOME:-$HOME/.local/state}/voicetype/logs/desktop/`.
+- Portable and source installations use `state/logs/desktop/`.
+
+To follow today's file from a source or portable installation, run
+
+```sh
+tail -F "state/logs/desktop/voicetype.$(date -u +%F).log"
+```
+
+Find the `dictation.finished` event near the time of the problem. Use its `run` and `session` values together because session numbers restart with the app. For example, to see one attempt across the retained files, substitute the identifiers from your log.
+
+```sh
+grep -hE 'run=1797000000000-12345 .*session=3([^0-9]|$)' state/logs/desktop/voicetype.*.log
+```
+
+Check `outcome`, `history_saved` and any failure stage. A successful paste means Voice Type sent the shortcut. The destination app does not confirm that it accepted the text.
+
+For individual transcription request timings and window events, quit from the tray and launch with `VOICETYPE_LOG=debug ./run.sh` or `VOICETYPE_LOG=debug voicetype`. Launch normally again to return to the default level. If Voice Type cannot open its log directory, diagnostics go to the terminal.
+
+Logs include activity times and durations. Review excerpts before sharing. Older `logs/voicetype.log` and `logs/server.log` files may contain app names or personal paths and remain untouched. For raw engine diagnostics, see [running the server directly](../inference/README.md#run-the-server-directly).
+
 ## Storage
 
 | Contents | Standard defaults | Portable defaults |

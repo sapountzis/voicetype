@@ -11,7 +11,16 @@ pub fn parse(text: &str) -> Vec<String> {
 }
 
 pub fn load(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path).map(|t| parse(&t)).unwrap_or_default()
+    parse(&read(path))
+}
+
+pub(crate) fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(event = "vocabulary.read_failed", reason = ?e.kind());
+        }
+        String::new()
+    })
 }
 
 #[cfg(test)]

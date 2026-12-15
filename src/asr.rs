@@ -30,10 +30,10 @@ impl Transcriber for Asr {
             if e.is_connect() || e.is_request() { TranscribeError::ServerUnreachable } else { failed(e.into()) }
         })?;
         let status = response.status();
-        let reply: Value = response.json().await.map_err(|e| failed(e.into()))?;
         if !status.is_success() {
-            return Err(failed(anyhow::anyhow!("speech recognition returned {status}")));
+            return Err(TranscribeError::Http(status.as_u16()));
         }
+        let reply: Value = response.json().await.map_err(|e| failed(e.into()))?;
         text(&reply).map(String::from).ok_or_else(|| failed(anyhow::anyhow!("no text in reply")))
     }
 }

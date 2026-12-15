@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, debug, error, info};
 
 use super::ports::{Command, Dictation, FRAME_LEN, Failure, Frame, SAMPLE_RATE, TranscribeError, Transcriber, Voice};
 use super::segmenter::{Segmenter, Vad, level};
@@ -31,11 +31,11 @@ pub struct Spec {
 /// Cancelling the token ends both tasks and any request in flight, and nothing is sent.
 pub fn spawn(s: Spec) {
     let (tx, rx) = mpsc::unbounded_channel();
-    let span = info_span!("session", id = s.id);
-    tokio::spawn(segment(s.frames, s.vad, s.voice, tx, s.cancel.clone()).instrument(span.clone()));
-    tokio::spawn(work(s.id, rx, s.transcriber, s.vocabulary, s.commands, s.cancel).instrument(span));
+    tokio::spawn(segment(s.frames, s.vad, s.voice, tx, s.cancel.clone()).in_current_span());
+    tokio::spawn(work(s.id, rx, s.transcriber, s.vocabulary, s.commands, s.cancel).in_current_span());
 }
 
+#[tracing::instrument(name = "segmentation", skip_all)]
 async fn segment(
     mut frames: mpsc::UnboundedReceiver<anyhow::Result<Frame>>,
     mut vad: Vad,
@@ -55,8 +55,8 @@ async fn segment(
                 count += 1;
                 let prob = match vad(&frame) {
                     Ok(p) => p,
-                    Err(e) => {
-                        warn!(error = %e, "voice detection failed");
+                    Err(_) => {
+                        error!(event = "vad.failed");
                         let _ = pieces.send(Item::Failed(Failure::Transcription));
                         return;
                     }
@@ -69,7 +69,7 @@ async fn segment(
                 }
             }
             Some(Err(e)) => {
-                warn!(error = %e, "microphone failed");
+                error!(event = "microphone.failed", reason = %crate::diagnostics::reason(&e));
                 let _ = pieces.send(Item::Failed(Failure::Microphone));
                 return;
             }
@@ -86,6 +86,7 @@ async fn segment(
     }
 }
 
+#[tracing::instrument(name = "transcription", skip_all)]
 async fn work(
     id: u64,
     mut pieces: mpsc::UnboundedReceiver<Item>,
@@ -95,6 +96,7 @@ async fn work(
     cancel: CancellationToken,
 ) {
     let mut texts = Vec::new();
+    let mut total_request_ms = 0;
     let result = loop {
         let item = tokio::select! {
             _ = cancel.cancelled() => return,
@@ -102,29 +104,40 @@ async fn work(
         };
         match item {
             Some(Item::Piece(samples)) => {
+                let audio_ms = samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
+                debug!(event = "transcription.requested", index = texts.len(), audio_ms);
                 let started = Instant::now();
                 let reply = tokio::select! {
                     _ = cancel.cancelled() => return,
                     reply = transcriber.transcribe(&samples, &vocabulary) => reply,
                 };
-                let audio_ms = samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
                 let request_ms = started.elapsed().as_millis() as u64;
+                total_request_ms += request_ms;
                 match reply {
                     Ok(text) => {
-                        info!(index = texts.len(), audio_ms, request_ms, "piece");
+                        debug!(event = "transcription.piece", index = texts.len(), audio_ms, request_ms);
                         texts.push(text);
                     }
                     Err(TranscribeError::ServerUnreachable) => {
-                        warn!(index = texts.len(), audio_ms, "server unreachable");
+                        error!(event = "transcription.failed", index = texts.len(), audio_ms, request_ms, reason = "unreachable");
                         break Err(Failure::Server);
                     }
+                    Err(TranscribeError::Http(status)) => {
+                        error!(event = "transcription.failed", index = texts.len(), audio_ms, request_ms, status);
+                        break Err(Failure::Transcription);
+                    }
                     Err(TranscribeError::Failed(e)) => {
-                        warn!(index = texts.len(), audio_ms, error = %e, "piece failed");
+                        error!(event = "transcription.failed", index = texts.len(), audio_ms, request_ms, reason = %crate::diagnostics::reason(&e));
                         break Err(Failure::Transcription);
                     }
                 }
             }
-            Some(Item::End(duration)) => break Ok(Dictation { text: fillers::remove(&transcript::join(&texts)), duration }),
+            Some(Item::End(duration)) => {
+                let text = fillers::remove(&transcript::join(&texts));
+                info!(event = "transcription.completed", pieces = texts.len(), total_request_ms,
+                    audio_ms = duration.as_millis() as u64, empty = text.trim().is_empty());
+                break Ok(Dictation { text, duration });
+            }
             Some(Item::Failed(f)) => break Err(f),
             None => return,
         }

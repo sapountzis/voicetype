@@ -10,17 +10,25 @@ use crate::dictation::ports::Phase;
 
 /// Registration errors are displayed directly in Settings.
 pub fn register(keys: &GlobalKeys, hotkey: &str) -> Result<(), String> {
-    let parsed: Hotkey = hotkey.parse().map_err(|_| format!("{hotkey} is not a shortcut"))?;
+    let parsed: Hotkey = hotkey.parse().map_err(|_| {
+        tracing::warn!(event = "hotkey.registration_failed", reason = "invalid");
+        format!("{hotkey} is not a shortcut")
+    })?;
     keys.grab(Action::Dictation, parsed).map_err(|e| {
-        tracing::warn!(hotkey, error = %e, "hotkey registration failed");
+        let reason = match e { GrabError::Taken => "conflict", GrabError::Failed(_) => "x11" };
+        tracing::warn!(event = "hotkey.registration_failed", reason);
         format!("{hotkey} is taken by another app")
-    })
+    })?;
+    tracing::info!(event = "hotkey.registered");
+    Ok(())
 }
 
 /// Frees the dictation hotkey while Settings captures a new one, so pressing it reaches the page.
 pub fn pause(keys: &GlobalKeys) {
-    if let Err(e) = keys.release(Action::Dictation) {
-        tracing::warn!(error = %e, "releasing the hotkey failed");
+    if keys.release(Action::Dictation).is_err() {
+        tracing::warn!(event = "hotkey.release_failed");
+    } else {
+        tracing::debug!(event = "hotkey.released");
     }
 }
 
@@ -31,7 +39,7 @@ pub fn follow_phase(keys: &GlobalKeys, phase: Phase) {
     } else {
         keys.release(Action::Cancel).map_err(|e| e.to_string())
     };
-    if let Err(e) = result {
-        tracing::warn!(?phase, error = %e, "following the phase with Esc failed");
+    if result.is_err() {
+        tracing::warn!(event = "hotkey.escape_failed", ?phase);
     }
 }

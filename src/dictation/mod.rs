@@ -8,10 +8,11 @@ pub mod transcript;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{Instrument, Span, error, info, info_span, warn};
 
 use crate::history::History;
 use crate::vocabulary;
@@ -60,6 +61,8 @@ pub struct Channels {
 
 struct Running {
     id: u64,
+    span: Span,
+    started: Instant,
     /// Dropping it stops the source. Taken when recording stops.
     guard: Option<Box<dyn Send>>,
     cancel: CancellationToken,
@@ -106,35 +109,45 @@ impl Controller {
     pub async fn run(mut self) {
         while let Some(command) = self.commands.recv().await {
             let before = self.phase;
-            let described = match &command {
-                Command::Transcribed { session, .. } => format!("Transcribed session={session}"),
-                other => format!("{other:?}"),
+            let (name, source) = command.description();
+            if let Command::Transcribed { session, .. } = &command
+                && self.session.as_ref().is_none_or(|s| s.id != *session)
+            {
+                info!(event = "command.ignored", session, ?before, command = name, source, reason = "stale_result");
+                continue;
+            }
+            let span = if before == Phase::Idle && matches!(command, Command::Toggle | Command::Retry(_)) {
+                self.last_id += 1;
+                info_span!("dictation", session = self.last_id)
+            } else {
+                self.session.as_ref().map(|s| s.span.clone()).unwrap_or_else(Span::none)
             };
-            match self.handle(command).await {
+            let next = self.handle(command, source).instrument(span.clone()).await;
+            span.in_scope(|| match next {
                 Some(after) => {
                     self.phase = after;
+                    info!(event = "command.handled", ?before, command = name, ?after, source);
                     self.phase_tx.send_replace(after);
-                    info!(?before, command = %described, ?after);
                 }
-                None => info!(?before, command = %described, "ignored"),
-            }
+                None => info!(event = "command.ignored", ?before, command = name, source, reason = "phase"),
+            });
         }
     }
 
     /// Returns the next phase, or None when the command is ignored in this phase.
-    async fn handle(&mut self, command: Command) -> Option<Phase> {
+    async fn handle(&mut self, command: Command, source: &'static str) -> Option<Phase> {
         use Command::*;
         use Phase::*;
         match (self.phase, command) {
             (phase, ServerExited) => {
-                self.stop_session();
+                self.cancel("server_exited");
                 if matches!(phase, Recording | Transcribing) {
                     self.notify(Notice::Error(SERVER_STOPPED.into()));
                 }
                 Some(ServerDown)
             }
             (_, RestartServer) => {
-                self.stop_session();
+                self.cancel("server_restart");
                 let _ = self.server.send(ServerRequest::Restart);
                 Some(Starting)
             }
@@ -147,81 +160,88 @@ impl Controller {
                 self.notify(Notice::Error(SERVER_DOWN.into()));
                 Some(ServerDown)
             }
-            (Idle, Toggle) => {
-                let target = self.deps.output.capture_target().await;
-                match self.deps.microphone.start() {
+            (Idle, cmd @ (Toggle | Retry(_))) => {
+                let retry = matches!(cmd, Retry(_));
+                let started = Instant::now();
+                info!(event = "dictation.started", source);
+                let (target, recording, phase) = if retry {
+                    (None, self.deps.last_recording.start(), Transcribing)
+                } else {
+                    let target = self.deps.output.capture_target().await;
+                    (Some(target), self.deps.microphone.start(), Recording)
+                };
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                match recording {
                     Ok(recording) => {
-                        self.start_session(recording, Some(target));
-                        Some(Recording)
+                        info!(event = "audio.ready", elapsed_ms, retry);
+                        self.start_session(recording, target, started);
+                        Some(phase)
+                    }
+                    Err(e) if retry => {
+                        info!(event = "dictation.finished", outcome = "retry_unavailable", elapsed_ms, reason = %crate::diagnostics::reason(&e));
+                        self.notify(Notice::Info(NOTHING_TO_RETRY.into()));
+                        Some(Idle)
                     }
                     Err(e) => {
-                        error!(error = %e, "microphone did not start");
+                        error!(event = "dictation.finished", outcome = "microphone_unavailable", elapsed_ms, reason = %crate::diagnostics::reason(&e));
                         self.notify(Notice::Error(MIC_UNAVAILABLE.into()));
                         Some(Idle)
                     }
                 }
             }
-            (Idle, Retry) => match self.deps.last_recording.start() {
-                Ok(recording) => {
-                    self.start_session(recording, None);
-                    Some(Transcribing)
-                }
-                Err(e) => {
-                    info!(error = %e, "no last recording");
-                    self.notify(Notice::Info(NOTHING_TO_RETRY.into()));
-                    Some(Idle)
-                }
-            },
             (Recording, Toggle) => {
                 if let Some(s) = &mut self.session {
                     drop(s.guard.take());
+                    info!(event = "recording.stopped", elapsed_ms = s.started.elapsed().as_millis() as u64);
                 }
                 Some(Transcribing)
             }
-            (Recording | Transcribing, Cancel) => {
-                self.stop_session();
+            (Recording | Transcribing, Cancel(_)) => {
+                self.cancel("cancelled");
                 Some(Idle)
             }
-            (Recording | Transcribing, Transcribed { session, result })
-                if self.session.as_ref().is_some_and(|s| s.id == session) =>
-            {
-                let target = self.session.as_mut().and_then(|s| s.target.take());
-                self.stop_session();
-                self.finish(result, target).await;
+            (Recording | Transcribing, Transcribed { result, .. }) => {
+                if let Some(s) = self.stop_session() {
+                    let (outcome, history_saved) = self.finish(result, s.target).await;
+                    info!(event = "dictation.finished", outcome, history_saved, elapsed_ms = s.started.elapsed().as_millis() as u64);
+                }
                 Some(Idle)
             }
             _ => None,
         }
     }
 
-    async fn finish(&mut self, result: Result<Dictation, Failure>, target: Option<Target>) {
+    #[tracing::instrument(name = "delivery", skip_all)]
+    async fn finish(&mut self, result: Result<Dictation, Failure>, target: Option<Target>) -> (&'static str, bool) {
         let dictation = match result {
-            Err(failure) => return self.notify(Notice::Error(failure.message().into())),
-            Ok(d) if d.text.trim().is_empty() => return self.notify(Notice::Info(NOTHING_HEARD.into())),
+            Err(failure) => {
+                self.notify(Notice::Error(failure.message().into()));
+                return ("failed", false);
+            }
+            Ok(d) if d.text.trim().is_empty() => {
+                self.notify(Notice::Info(NOTHING_HEARD.into()));
+                return ("nothing_heard", false);
+            }
             Ok(d) => d,
         };
-        if let Err(e) = self.deps.history.lock().unwrap().add(&dictation.text, dictation.duration) {
-            error!(error = %e, "saving to history failed");
-        }
+        let saved = self.deps.history.lock().unwrap().add(&dictation.text, dictation.duration)
+            .inspect_err(|e| warn!(event = "history.save_failed", reason = %crate::diagnostics::reason(e))).is_ok();
         let output = &self.deps.output;
         let (result, success) = match &target {
             Some(target) => (output.deliver(&dictation.text, target).await, Notice::Done),
             None => (output.copy(&dictation.text).await, Notice::Info(COPIED.into())),
         };
-        match result {
-            Ok(()) => {
-                info!(class = target.as_ref().map(|t| t.class.as_str()), "delivered");
-                self.notify(success);
-            }
-            Err(e) => {
-                warn!(error = %e, "paste failed");
-                self.notify(Notice::Warn(PASTE_FAILED.into()));
-            }
-        }
+        let outcome = if result.is_ok() {
+            self.notify(success);
+            if target.is_some() { "delivered" } else { "copied" }
+        } else {
+            self.notify(Notice::Warn(PASTE_FAILED.into()));
+            if target.is_some() { "paste_failed" } else { "copy_failed" }
+        };
+        (outcome, saved)
     }
 
-    fn start_session(&mut self, recording: Recording, target: Option<Target>) {
-        self.last_id += 1;
+    fn start_session(&mut self, recording: Recording, target: Option<Target>, started: Instant) {
         let cancel = CancellationToken::new();
         session::spawn(session::Spec {
             id: self.last_id,
@@ -233,15 +253,21 @@ impl Controller {
             commands: self.sender.clone(),
             cancel: cancel.clone(),
         });
-        self.session = Some(Running { id: self.last_id, guard: Some(recording.guard), cancel, target });
+        self.session = Some(Running { id: self.last_id, started, span: Span::current(), guard: Some(recording.guard), cancel, target });
     }
 
-    fn stop_session(&mut self) {
-        if let Some(s) = self.session.take() {
-            drop(s.guard);
-            s.cancel.cancel();
-            self.voice_tx.send_replace(Voice::default());
+    fn cancel(&mut self, outcome: &'static str) {
+        if let Some(s) = self.stop_session() {
+            info!(event = "dictation.finished", outcome, elapsed_ms = s.started.elapsed().as_millis() as u64);
         }
+    }
+
+    fn stop_session(&mut self) -> Option<Running> {
+        let mut s = self.session.take()?;
+        drop(s.guard.take());
+        s.cancel.cancel();
+        self.voice_tx.send_replace(Voice::default());
+        Some(s)
     }
 
     fn notify(&self, notice: Notice) {

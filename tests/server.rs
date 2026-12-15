@@ -46,7 +46,6 @@ impl Fake {
             backend: voicetype::provision::Backend::Cpu,
             fallback: false,
             address: format!("127.0.0.1:{}", self.port),
-            log: self.dir.path().join("server.log"),
             load_timeout,
             poll: Duration::from_millis(100),
         }
@@ -158,7 +157,7 @@ async fn quitting_stops_the_whole_group() {
     s.quit().await;
     assert!(!alive(pid));
     assert!(!alive(child));
-    assert!(std::fs::read_to_string(fake.path("server.log")).unwrap().contains("GET /v1/models"), "output goes to the log");
+    assert!(!fake.path("server.log").exists(), "raw engine output stays out of persistent logs");
 }
 
 #[tokio::test(flavor = "multi_thread")]

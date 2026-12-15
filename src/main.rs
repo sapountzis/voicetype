@@ -80,7 +80,8 @@ fn run(json: bool) -> Result<bool> {
     let paths = Paths::resolve(portable)?;
     let Some(command) = command else {
         ensure!(launch || std::env::args().len() == 1, "Choose setup, repair, doctor or models list");
-        voicetype::app::run(paths)?;
+        let code = voicetype::app::run(paths)?;
+        if code != 0 { std::process::exit(code); }
         return Ok(true);
     };
     let mut options = Options::load(&paths)?;

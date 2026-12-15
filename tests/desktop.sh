@@ -45,13 +45,13 @@ export DISPLAY=:77 XDG_CONFIG_HOME=$D/xdg/config XDG_DATA_HOME=$D/xdg/data XDG_C
 export GSETTINGS_BACKEND=memory   # no terminal bell, no writes to your dconf
 export PIPEWIRE_RUNTIME_DIR=$D/pipewire PULSE_SERVER=unix:$D/pulse/native   # the private audio server only
 mkdir -p "$PIPEWIRE_RUNTIME_DIR"
-LOG=$ROOT/state/logs/voicetype.log
+LOG=$ROOT/state/logs/desktop
 failed=0
 shot() { import -window root "$D/$1.png"; }
 check() { if new | grep -qE "$2"; then echo "ok    $1"; else echo "FAIL  $1"; failed=1; fi; }
-wait_for() { for _ in $(seq 1 60); do new | grep -qE "$1" && return; sleep 0.5; done; }
+wait_for() { for _ in $(seq 1 "${2:-60}"); do new | grep -qE "$1" && return; sleep 0.5; done; }
 count() { new | grep -cE "$1"; }
-new() { tail -n +$((START + 1)) "$LOG"; }   # lines written by this run
+new() { grep -hE " run=[0-9]+-$APP_PID " "$LOG"/voicetype.*.log 2>/dev/null; }
 esc_free() { python3 -I -c '   # whether another app can grab Esc, which fails while someone holds it
 from Xlib import X, XK, display
 d = display.Display(); root = d.screen().root; caught = []
@@ -70,20 +70,22 @@ metacity --replace --no-composite >/dev/null 2>&1 &
 touch "$D/target.txt"
 xed "$D/target.txt" >/dev/null 2>&1 &
 sleep 3
-START=$(wc -l <"$LOG" 2>/dev/null || echo 0)
 rm -f "$ROOT/state/settings.toml"   # the default hotkey
 ALSA_CONFIG_PATH=$D/asound.conf "$ROOT/run.sh" >/dev/null 2>&1 & APP_PID=$!
-wait_for 'after=Idle'
-check "server ready" 'command=ServerReady after=Idle'
+wait_for 'after=Idle' 170
+check "server ready" 'command="ServerReady" after=Idle'
 
 xdotool search --onlyvisible --sync --class xed windowactivate --sync; sleep 0.5
 xdotool key ctrl+space; sleep 2; shot 1-recording
 size=$(xwininfo -name "voicetype indicator" | awk '/Width:/{w=$2} /Height:/{h=$2} END{print w "x" h}')
 if [ "$size" = 400x64 ]; then echo "ok    pill window is 400x64"; else echo "FAIL  pill window is $size"; failed=1; fi
 xdotool keydown ctrl+space; sleep 0.3; xdotool keyup ctrl+space
-wait_for 'paste class'
+wait_for 'event="paste.completed"'
+check "indicator reporting" 'event="ui.ready" window="indicator"'
+check "main reporting" 'event="ui.ready" window="main"'
+check "transcription correlated" 'session=1}.*event="transcription.completed"'
 sleep 1; shot 2-editor
-check "editor paste with Ctrl+V" 'paste class=Xed shortcut=CtrlV ok=true'
+check "editor paste with Ctrl+V" 'session=1}.*event="paste.completed" shortcut=CtrlV '
 xdotool key ctrl+s; sleep 1
 if grep -qi 'fellow Americans' "$D/target.txt"; then echo "ok    editor received speech"; else echo "FAIL  editor text"; failed=1; fi
 if esc_free; then echo "ok    Esc is free after a dictation"; else echo "FAIL  Esc is free after a dictation"; failed=1; fi
@@ -96,42 +98,42 @@ before_cancel=$(stat -c %s "$D/speaker.wav")
 xdotool key Escape; sleep 1
 before_resume=$(stat -c %s "$D/speaker.wav")
 kill -CONT "${views[@]}" || failed=1
-check "Esc cancels" 'before=Recording command=Cancel after=Idle'
+check "Esc cancels" 'before=Recording command="Cancel" after=Idle'
 
 /usr/libexec/gnome-terminal-server --app-id local.voicetype.test >/dev/null 2>&1 &
 sleep 2
 gnome-terminal --app-id local.voicetype.test -- tee "$D/terminal.txt" >/dev/null 2>&1 &
 timeout 10 xdotool search --onlyvisible --sync --class gnome-terminal windowactivate --sync; sleep 0.5
 xdotool key ctrl+space; sleep 2; xdotool key ctrl+space
-wait_for 'paste class=Gnome-terminal'
+wait_for 'event="paste.completed" shortcut=CtrlShiftV'
 sleep 1; shot 3-terminal
-check "terminal paste with Ctrl+Shift+V" 'paste class=Gnome-terminal shortcut=CtrlShiftV ok=true'
+check "terminal paste with Ctrl+Shift+V" 'session=3}.*event="paste.completed" shortcut=CtrlShiftV '
 xdotool key Return; sleep 0.5
 if grep -qi 'fellow Americans' "$D/terminal.txt"; then echo "ok    terminal received speech"; else echo "FAIL  terminal text"; failed=1; fi
-if new | grep -qi 'fellow Americans'; then echo "FAIL  transcript in log"; failed=1; else echo "ok    transcript absent from log"; fi
+if new | grep -qiE 'fellow Americans|class=|Gnome-terminal|Xed|/home/|/tmp/'; then echo "FAIL  private data in log"; failed=1; else echo "ok    private data absent from log"; fi
 
 # a second launch opens the running app's window
 "$ROOT/run.sh" >/dev/null 2>&1; sleep 2; shot 4-history
-if [ "$(count 'voicetype starting')" -eq 2 ] && [ "$(pgrep -P $$ -cx voicetype)" -eq 1 ]; then echo "ok    single instance"; else echo "FAIL  single instance"; failed=1; fi
+if [ "$(count 'event="app.reactivated"')" -eq 1 ] && [ "$(pgrep -P $$ -cx voicetype)" -eq 1 ]; then echo "ok    single instance"; else echo "FAIL  single instance"; failed=1; fi
 
 # Settings: capture the current hotkey, then Ctrl+Alt+K, then use it
 W=$(xdotool search --name '^voicetype$' | tail -1)
 MID=$(( $(xdotool getwindowgeometry --shell "$W" | sed -n 's/^WIDTH=//p') / 2 ))   # tabs and settings are centred
 xdotool windowactivate --sync "$W" mousemove --window "$W" $((MID + 47)) 32 click 1; sleep 0.5   # Settings tab
-toggles=$(count 'command=Toggle')
+toggles=$(count 'command="Toggle"')
 xdotool mousemove --window "$W" "$MID" 130 click 1; sleep 0.5                                    # hotkey field
 xdotool key ctrl+space; sleep 1
-if grep -q 'hotkey = "Ctrl+Space"' "$ROOT/state/settings.toml" && [ "$(count 'command=Toggle')" -eq "$toggles" ]; then
+if grep -q 'hotkey = "Ctrl+Space"' "$ROOT/state/settings.toml" && [ "$(count 'command="Toggle"')" -eq "$toggles" ]; then
   echo "ok    current hotkey captured in Settings"; else echo "FAIL  current hotkey captured in Settings"; failed=1; fi
 xdotool mousemove --window "$W" "$MID" 130 click 1; sleep 0.5
 xdotool key ctrl+alt+k; sleep 1; shot 5-settings
 if grep -q 'hotkey = "Ctrl+Alt+K"' "$ROOT/state/settings.toml"; then echo "ok    hotkey saved"; else echo "FAIL  hotkey saved"; failed=1; fi
 xdotool key Escape; sleep 0.5                        # hides the main window
-toggles=$(count 'command=Toggle')
+toggles=$(count 'command="Toggle"')
 xdotool key ctrl+space; sleep 1
-if [ "$(count 'command=Toggle')" -eq "$toggles" ]; then echo "ok    old hotkey released"; else echo "FAIL  old hotkey released"; failed=1; fi
+if [ "$(count 'command="Toggle"')" -eq "$toggles" ]; then echo "ok    old hotkey released"; else echo "FAIL  old hotkey released"; failed=1; fi
 xdotool key ctrl+alt+k; sleep 1; xdotool key Escape; sleep 1
-if [ "$(count 'command=Toggle')" -gt "$toggles" ]; then echo "ok    new hotkey works"; else echo "FAIL  new hotkey works"; failed=1; fi
+if [ "$(count 'command="Toggle"')" -gt "$toggles" ]; then echo "ok    new hotkey works"; else echo "FAIL  new hotkey works"; failed=1; fi
 
 SERVER_PID=$(pgrep -P "$APP_PID" -x llama-server)
 kill -TERM "$APP_PID"; sleep 6

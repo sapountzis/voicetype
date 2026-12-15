@@ -1,10 +1,11 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use tauri::image::Image;
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tracing::{Span, error, info, warn};
 
 use super::x11;
 use crate::dictation::ports::{Target, TextOutput};
@@ -20,7 +21,7 @@ const TERMINALS: &[&str] = &[
 /// Time for the target to read the clipboard before it is restored.
 const PASTE_WAIT: Duration = Duration::from_millis(250);
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Shortcut {
     CtrlV,
     CtrlShiftV,
@@ -39,12 +40,12 @@ impl<R: Runtime> TextOutput for Paste<R> {
     async fn capture_target(&self) -> Target {
         match tokio::task::spawn_blocking(x11::active_window).await {
             Ok(Ok(t)) => t,
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "no active window");
+            Ok(Err(_)) => {
+                warn!(event = "paste.target_unavailable");
                 Target::default()
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "active window lookup panicked");
+            Err(_) => {
+                warn!(event = "paste.lookup_worker_failed");
                 Target::default()
             }
         }
@@ -52,11 +53,13 @@ impl<R: Runtime> TextOutput for Paste<R> {
 
     async fn deliver(&self, text: &str, target: &Target) -> anyhow::Result<()> {
         let (app, text, target) = (self.app.clone(), text.to_string(), target.clone());
-        tokio::task::spawn_blocking(move || deliver(&app, &text, &target)).await?
+        let span = Span::current();
+        tokio::task::spawn_blocking(move || span.in_scope(|| deliver(&app, &text, &target)))
+            .await.inspect_err(|_| error!(event = "paste.failed", stage = "worker"))?
     }
 
     async fn copy(&self, text: &str) -> anyhow::Result<()> {
-        Ok(self.app.clipboard().write_text(text)?)
+        Ok(self.app.clipboard().write_text(text).inspect_err(|_| error!(event = "copy.failed"))?)
     }
 }
 
@@ -67,21 +70,25 @@ enum Saved {
 }
 
 fn deliver<R: Runtime>(app: &AppHandle<R>, text: &str, target: &Target) -> anyhow::Result<()> {
-    x11::wait_for_key_release()?;
+    let started = Instant::now();
+    let shortcut = shortcut(&target.class);
+    let failed = |stage: &'static str| {
+        error!(event = "paste.failed", ?shortcut, stage, elapsed_ms = started.elapsed().as_millis() as u64);
+    };
+    x11::wait_for_key_release().inspect_err(|_| failed("key_release"))?;
     let clipboard = app.clipboard();
     let saved = match (clipboard.read_text(), clipboard.read_image()) {
         (Ok(t), _) => Saved::Text(t),
         (_, Ok(i)) => Saved::Image(i.rgba().to_vec(), i.width(), i.height()),
         _ => Saved::Nothing,
     };
-    clipboard.write_text(text)?;
-    let pasted = x11::activate(target.window).and_then(|()| {
-        let keys = shortcut(&target.class);
+    clipboard.write_text(text).inspect_err(|_| failed("clipboard_write"))?;
+    let pasted = x11::activate(target.window).inspect_err(|_| failed("activate_window")).and_then(|()| {
         // Give the terminal time to enable Paste after the clipboard owner changes.
-        if keys == Shortcut::CtrlShiftV {
+        if shortcut == Shortcut::CtrlShiftV {
             std::thread::sleep(Duration::from_millis(50));
         }
-        press(keys)
+        press(shortcut).inspect_err(|_| failed("key_injection"))
     });
     std::thread::sleep(PASTE_WAIT);
     let restored = match saved {
@@ -89,10 +96,12 @@ fn deliver<R: Runtime>(app: &AppHandle<R>, text: &str, target: &Target) -> anyho
         Saved::Image(rgba, w, h) => clipboard.write_image(&Image::new_owned(rgba, w, h)),
         Saved::Nothing => clipboard.clear(),
     };
-    if let Err(e) = restored {
-        tracing::warn!(error = %e, "restoring the clipboard failed");
+    if restored.is_err() {
+        warn!(event = "clipboard.restore_failed");
     }
-    tracing::info!(class = %target.class, shortcut = ?shortcut(&target.class), ok = pasted.is_ok(), "paste");
+    if pasted.is_ok() {
+        info!(event = "paste.completed", ?shortcut, elapsed_ms = started.elapsed().as_millis() as u64);
+    }
     pasted
 }
 

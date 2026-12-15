@@ -22,7 +22,12 @@ function action(label, handle) {
 }
 
 async function openApp() {
-  await import("./main.js");
+  try {
+    await import("./main.js");
+  } catch (error) {
+    window.diagnostics.report("initialization_failed");
+    throw error;
+  }
   $("welcome").remove();
   $("workspace").inert = false;
   $("list").focus();

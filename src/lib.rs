@@ -3,6 +3,7 @@ pub mod asr;
 pub mod audio;
 pub mod autostart;
 pub mod config;
+mod diagnostics;
 pub mod dictation;
 pub mod history;
 pub mod output;

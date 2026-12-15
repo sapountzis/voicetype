@@ -52,7 +52,7 @@ type Writer = WavWriter<std::io::BufWriter<std::fs::File>>;
 /// Messages to the audio thread, from the cpal callbacks and the guard.
 enum Msg {
     Samples(Vec<f32>),
-    Failed(String),
+    Failed(cpal::Error),
     Stop,
 }
 
@@ -68,16 +68,18 @@ impl AudioSource for Microphone {
         let (ready_tx, ready_rx) = std_mpsc::channel();
         let callbacks = msg_tx.clone();
         let path = self.path.clone();
+        let span = tracing::Span::current();
         // The cpal stream can't move between threads, so it lives on this one.
         let thread = std::thread::Builder::new().name("audio".into()).spawn(move || {
+            let _entered = span.enter();
             let opened = open_stream(callbacks).and_then(|s| Ok((s, WavWriter::create(&path, SPEC)?)));
             match opened {
                 Ok((stream, writer)) => {
                     let _ = ready_tx.send(Ok(()));
                     let writer = record(&msg_rx, &frames_tx, writer);
                     drop(stream);
-                    if let Err(e) = writer.finalize() {
-                        tracing::error!(error = %e, "finishing last.wav failed");
+                    if writer.finalize().is_err() {
+                        tracing::warn!(event = "recording.file_failed", stage = "finalize");
                     }
                 }
                 Err(e) => {
@@ -91,7 +93,7 @@ impl AudioSource for Microphone {
 }
 
 fn open_stream(tx: std_mpsc::Sender<Msg>) -> anyhow::Result<cpal::Stream> {
-    let device = cpal::default_host().default_input_device().ok_or_else(|| anyhow::anyhow!("no input device"))?;
+    let device = cpal::default_host().default_input_device().ok_or(cpal::Error::from(cpal::ErrorKind::DeviceNotAvailable))?;
     let config = cpal::StreamConfig { channels: 1, sample_rate: SAMPLE_RATE, buffer_size: cpal::BufferSize::Default };
     let errors = tx.clone();
     let stream = device.build_input_stream::<f32, _, _>(
@@ -100,7 +102,7 @@ fn open_stream(tx: std_mpsc::Sender<Msg>) -> anyhow::Result<cpal::Stream> {
             let _ = tx.send(Msg::Samples(data.to_vec()));
         },
         move |e| {
-            let _ = errors.send(Msg::Failed(e.to_string()));
+            let _ = errors.send(Msg::Failed(e));
         },
         None,
     )?;
@@ -131,8 +133,8 @@ fn record(rx: &std_mpsc::Receiver<Msg>, frames: &mpsc::UnboundedSender<anyhow::R
         match msg {
             Msg::Samples(samples) => {
                 for &s in &samples {
-                    if !write_failed && let Err(e) = writer.write_sample(s) {
-                        tracing::error!(error = %e, "writing last.wav failed");
+                    if !write_failed && writer.write_sample(s).is_err() {
+                        tracing::warn!(event = "recording.file_failed", stage = "write");
                         write_failed = true;
                     }
                 }
@@ -249,7 +251,7 @@ mod tests {
     #[test]
     fn a_device_error_becomes_an_error_item() {
         let dir = tempfile::tempdir().unwrap();
-        let frames = run(vec![Msg::Samples(ramp(600, 0)), Msg::Failed("unplugged".into()), Msg::Stop], &dir.path().join("a.wav"));
+        let frames = run(vec![Msg::Samples(ramp(600, 0)), Msg::Failed(cpal::ErrorKind::DeviceNotAvailable.into()), Msg::Stop], &dir.path().join("a.wav"));
         assert!(frames[0].is_ok());
         assert!(frames.last().unwrap().is_err());
     }

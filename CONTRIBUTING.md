@@ -16,7 +16,10 @@ Start in a fresh checkout. Run `./setup --help` for system requirements. The bui
 ./setup --yes --build-only
 ./cargo.sh test --locked
 bash tests/setup.sh
+node --test tests/diagnostics.js
 ```
+
+The webview diagnostics tests use Node's built-in test runner. For new desktop events, use stable event names and explicit fields. Keep text, paths, command payloads and raw errors out of logs at every level. Prefer a safe error category and record the failure where its outcome is decided.
 
 For changes to the installer or packages, also run the [local release checks](docs/installation.md#local-release-checks).
 

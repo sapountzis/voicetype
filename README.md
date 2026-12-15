@@ -73,6 +73,8 @@ Voice Type processes audio locally. It stores transcripts in SQLite and keeps th
 
 Voice Type uses the clipboard to paste text. Clipboard managers and destination apps may retain a copy.
 
+[Desktop diagnostics](docs/installation.md#desktop-diagnostics) stay local. They record activity times, durations, paste shortcuts and outcomes. They exclude speech, transcripts, vocabulary, clipboard contents and destination app names.
+
 ## Documentation
 
 [Installation](docs/installation.md) · [Troubleshooting](docs/installation.md#troubleshooting) · [Storage](docs/installation.md#storage) · [Inference](inference/README.md)

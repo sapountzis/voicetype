@@ -37,13 +37,21 @@ function countLabel(n, noun) {
 
 async function loadHistory(fresh) {
   const before = entries[0]?.id;
-  entries = await invoke("history_list");
+  try {
+    entries = await invoke("history_list");
+  } catch {
+    return; // The Rust command records the database failure.
+  }
   const top = entries[0]?.id;
   const arrived = fresh && top !== undefined && top !== before;
   if (arrived && (selected === null || selected === before)) selected = top;
   if (!entries.some((e) => e.id === selected)) selected = entries[0]?.id ?? null;
-  renderList(arrived ? top : null);
-  renderDetail();
+  try {
+    renderList(arrived ? top : null);
+    renderDetail();
+  } catch {
+    window.diagnostics.report("history_render_failed");
+  }
 }
 
 function renderList(newId) {
@@ -104,7 +112,12 @@ function move(to) {
 }
 
 async function copy(text) {
-  await invoke("plugin:clipboard-manager|write_text", { text });
+  try {
+    await invoke("plugin:clipboard-manager|write_text", { text });
+  } catch {
+    window.diagnostics.report("copy_failed");
+    return;
+  }
   const b = $("copy");
   b.textContent = "Copied";
   setTimeout(() => (b.textContent = "Copy"), 1200);
@@ -133,7 +146,7 @@ async function del() {
   document.querySelector(`.item[data-id="${e.id}"]`)?.classList.add("gone");
   await new Promise((r) => setTimeout(r, 150));
   selected = next?.id ?? null;
-  await invoke("history_delete", { id: e.id }); // history-changed reloads the list
+  await invoke("history_delete", { id: e.id }).catch(() => loadHistory(false)); // history-changed reloads the list
 }
 $("delete").onclick = del;
 
@@ -145,9 +158,11 @@ function showPhase(p) {
   $("status").textContent = STATUS[p];
   $("statusbar").dataset.phase = p;
 }
-listen("phase", (e) => showPhase(e.payload));
-invoke("get_phase").then(showPhase);
-listen("history-changed", () => loadHistory(true));
+Promise.all([
+  listen("phase", (e) => showPhase(e.payload)),
+  listen("history-changed", () => loadHistory(true)),
+  invoke("get_phase").then(showPhase),
+]).then(() => window.diagnostics.report("ready"));
 
 document.addEventListener("keydown", (e) => {
   if (capturing) return;

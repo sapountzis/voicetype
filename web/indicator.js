@@ -173,9 +173,11 @@ function draw(now, mode) {
 $("x").addEventListener("mousedown", (e) => e.preventDefault());
 $("x").addEventListener("click", () => invoke("cancel"));
 
-listen("phase", (e) => onPhase(e.payload));
-listen("notice", (e) => onNotice(e.payload));
-listen("voice", (e) => onVoice(e.payload));
-invoke("get_phase").then((p) => {
-  if (phase === null) phase = p;
-});
+Promise.all([
+  listen("phase", (e) => onPhase(e.payload)),
+  listen("notice", (e) => onNotice(e.payload)),
+  listen("voice", (e) => onVoice(e.payload)),
+  invoke("get_phase").then((p) => {
+    if (phase === null) phase = p;
+  }),
+]).then(() => window.diagnostics.report("ready"));

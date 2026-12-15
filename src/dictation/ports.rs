@@ -10,9 +10,9 @@ pub enum Command {
     /// The dictation hotkey
     Toggle,
     /// Esc, or the pill's cancel button
-    Cancel,
+    Cancel(CancelSource),
     /// Tray or History: transcribe the last recording again
-    Retry,
+    Retry(RetrySource),
     /// Tray
     RestartServer,
     /// server.rs: "asr" loaded
@@ -21,6 +21,35 @@ pub enum Command {
     ServerExited,
     /// A session: all pieces done, or the first failure
     Transcribed { session: u64, result: Result<Dictation, Failure> },
+}
+
+#[derive(Debug)]
+pub enum CancelSource {
+    Hotkey,
+    Indicator,
+}
+
+#[derive(Debug)]
+pub enum RetrySource {
+    Tray,
+    History,
+}
+
+impl Command {
+    /// Never format the command itself. Transcribed contains the user's text.
+    pub fn description(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Toggle => ("Toggle", "hotkey"),
+            Self::Cancel(CancelSource::Hotkey) => ("Cancel", "hotkey"),
+            Self::Cancel(CancelSource::Indicator) => ("Cancel", "indicator"),
+            Self::Retry(RetrySource::Tray) => ("Retry", "tray"),
+            Self::Retry(RetrySource::History) => ("Retry", "history"),
+            Self::RestartServer => ("RestartServer", "tray"),
+            Self::ServerReady => ("ServerReady", "server"),
+            Self::ServerExited => ("ServerExited", "server"),
+            Self::Transcribed { .. } => ("Transcribed", "session"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +121,7 @@ pub enum TranscribeError {
     /// Becomes `Failure::Server`
     ServerUnreachable,
     /// Becomes `Failure::Transcription`
+    Http(u16),
     Failed(anyhow::Error),
 }
 

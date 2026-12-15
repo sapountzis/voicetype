@@ -1,3 +1,4 @@
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -18,7 +19,6 @@ pub struct Server {
     pub fallback: bool,
     /// host:port
     pub address: String,
-    pub log: PathBuf,
     /// Longest wait for "asr" to load before the server is stopped and reported as exited
     pub load_timeout: Duration,
     /// Interval between /v1/models checks while loading
@@ -38,11 +38,12 @@ pub async fn supervise(
     let report = |c: Command| {
         let _ = commands.send(c);
     };
-    loop {
+    for attempt in 1u64.. {
+        let backend = server.backend.name();
         let mut ready = false;
         let stopped = match server.spawn() {
             Ok(mut child) => {
-                info!(pid = child.id(), "server started");
+                info!(event = "server.started", attempt, backend, pid = child.id());
                 let started = Instant::now();
                 let reason = loop {
                     tokio::select! {
@@ -52,28 +53,32 @@ pub async fn supervise(
                             None => Stop::Quit,
                         },
                         status = child.wait() => {
-                            warn!(?status, "server exited by itself");
+                            match status {
+                                Ok(s) => warn!(event = "server.exited", attempt, backend, ready, code = s.code(), signal = s.signal()),
+                                Err(e) => error!(event = "server.wait_failed", attempt, reason = ?e.kind()),
+                            }
                             break Stop::Exited;
                         }
                         _ = tokio::time::sleep(server.poll), if !ready => {
                             if loaded(&http, &models).await {
                                 ready = true;
-                                info!(load_ms = started.elapsed().as_millis() as u64, "server ready");
+                                info!(event = "server.ready", attempt, backend, load_ms = started.elapsed().as_millis() as u64);
                                 report(Command::ServerReady);
                             } else if started.elapsed() > server.load_timeout {
-                                warn!(timeout_s = server.load_timeout.as_secs(), "asr did not load in time, stopping the server");
+                                warn!(event = "server.load_timeout", attempt, backend, timeout_s = server.load_timeout.as_secs());
                                 break Stop::Timeout;
                             }
                         }
                     }
                 };
                 if !matches!(reason, Stop::Exited) {
-                    stop(child.as_mut()).await;
+                    stop(child.as_mut(), attempt).await;
+                    info!(event = "server.stopped", attempt, backend, ?reason);
                 }
                 reason
             }
             Err(e) => {
-                error!(error = %e, script = %server.script.display(), "server did not start");
+                error!(event = "server.spawn_failed", attempt, backend, reason = %crate::diagnostics::reason(&e));
                 Stop::Exited
             }
         };
@@ -81,7 +86,7 @@ pub async fn supervise(
             Stop::Restart => continue,
             Stop::Quit => return,
             Stop::Exited | Stop::Timeout if server.fallback && !ready => {
-                warn!("Vulkan startup failed, retrying on CPU");
+                warn!(event = "server.fallback", attempt, from = backend, to = "cpu");
                 server.backend = crate::provision::Backend::Cpu;
                 server.fallback = false;
             }
@@ -97,6 +102,7 @@ pub async fn supervise(
     }
 }
 
+#[derive(Debug)]
 enum Stop {
     Restart,
     Quit,
@@ -106,29 +112,25 @@ enum Stop {
 
 impl Server {
     fn spawn(&self) -> anyhow::Result<Box<dyn ChildWrapper>> {
-        if let Some(dir) = self.log.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(&self.log)?;
         let mut command = tokio::process::Command::new(&self.script);
         command.env("PORT", self.address.parse::<std::net::SocketAddr>()?.port().to_string());
         command.arg(self.backend.name()).arg(&self.models).arg(&self.cache);
-        command.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        // Engine output can contain local paths and request data. Only persist supervisor events.
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         Ok(CommandWrap::from(command).wrap(ProcessGroup::leader()).wrap(PropagateThreadDeath::default()).spawn()?)
     }
 }
 
 /// SIGTERM to the whole group, SIGKILL after 5 s.
-async fn stop(child: &mut dyn ChildWrapper) {
-    if let Err(e) = child.signal(SIGTERM) {
-        warn!(error = %e, "SIGTERM failed");
+async fn stop(child: &mut dyn ChildWrapper, attempt: u64) {
+    if child.signal(SIGTERM).is_err() {
+        warn!(event = "server.signal_failed", attempt);
     }
     if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
-        warn!("server ignored SIGTERM for 5 s, killing it");
+        warn!(event = "server.force_kill", attempt, timeout_s = 5);
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
-    info!("server stopped");
 }
 
 const SIGTERM: i32 = 15;
