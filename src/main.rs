@@ -5,6 +5,7 @@ use anyhow::{Result, bail, ensure};
 use tokio_util::sync::CancellationToken;
 use voicetype::config::Paths;
 use voicetype::provision::{self, Backend, Options, Report};
+use voicetype::service::profile;
 
 const HELP: &str = "Voice Type — offline dictation for Linux
 
@@ -12,6 +13,9 @@ voicetype                         Launch the desktop app
 voicetype setup [--dry-run]       Prepare and verify offline speech recognition
 voicetype doctor                  Verify the runtime and model checksums
 voicetype repair                  Replace damaged or missing model files
+voicetype sharing                 Show the Local apps registration
+voicetype sharing on|off          Register this profile or make it private
+voicetype sharing switch          Explicitly replace another registered profile
 voicetype models list             Show the model files and their location
 
 --portable DIR    Keep data in this folder
@@ -72,6 +76,9 @@ fn run(json: bool) -> Result<bool> {
             "--non-interactive" => unattended = true,
             "--json" => (),
             "setup" | "doctor" | "repair" if command.is_none() => command = Some(arg),
+            "sharing" if command.is_none() => command = Some("status".into()),
+            "on" | "off" | "switch" if command.as_deref() == Some("status") => command = Some(arg),
+            "--drain" | "--refresh" if command.is_none() => command = Some(arg),
             "models" if command.is_none() && value()? == "list" => command = Some(arg),
             _ => bail!("Unknown argument {arg}. See voicetype --help"),
         }
@@ -81,9 +88,38 @@ fn run(json: bool) -> Result<bool> {
     let Some(command) = command else {
         ensure!(launch || std::env::args().len() == 1, "Choose setup, repair, doctor or models list");
         let code = voicetype::app::run(paths)?;
-        if code != 0 { std::process::exit(code); }
+        if code != 0 {
+            std::process::exit(code);
+        }
         return Ok(true);
     };
+    match command.as_str() {
+        "--drain" => {
+            let _guard = profile::operation_lock(&paths)?;
+            let _idle = profile::drain(&paths)?;
+            return Ok(true);
+        }
+        "--refresh" => {
+            if profile::registration_id(&paths)?.is_some() && profile::managed() {
+                profile::set(&paths, true, false)?;
+            }
+            return Ok(true);
+        }
+        "status" | "on" | "off" | "switch" => {
+            if command != "status" {
+                profile::set(&paths, command != "off", command == "switch")?;
+            }
+            let registered = profile::registration_id(&paths)?.is_some();
+            if json {
+                println!("{}", serde_json::json!({"registered":registered}));
+            } else {
+                println!("Local apps · {}", if registered { "registered" } else { "private" });
+            }
+            return Ok(true);
+        }
+        "doctor" | "models" | "setup" | "repair" => {}
+        _ => bail!("Choose voicetype sharing on, off or switch"),
+    }
     let mut options = Options::load(&paths)?;
     if let Some(dir) = models {
         options.models_dir = Some(dir);
@@ -96,7 +132,11 @@ fn run(json: bool) -> Result<bool> {
         "models" => false,
         _ => dry_run || !yes,
     };
-    let report = provision::inspect(&paths, &options, verify)?;
+    let mut report = provision::inspect(&paths, &options, verify)?;
+    if command == "doctor" && profile::registration_id(&paths)?.is_some() && profile::advertised(&paths)?.is_none() {
+        report.issues.push("Local apps is registered but unavailable. Run voicetype sharing on in a systemd user session.".into());
+        report.status = "error";
+    }
     if dry_run || command == "doctor" || command == "models" || !report.issues.is_empty() {
         print_report(&report, json)?;
         return Ok(report.issues.is_empty() && (command != "doctor" || report.verified));
@@ -110,7 +150,7 @@ fn run(json: bool) -> Result<bool> {
         ensure!(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"), "Setup cancelled");
         yes = true;
     }
-    let report = provision::prepare(&paths, &options, yes, &CancellationToken::new(), |p| {
+    let report = provision::setup(&paths, &options, yes, &CancellationToken::new(), |p| {
         if io::stderr().is_terminal() {
             eprint!("\r{} · {:.0}%   ", p.stage, p.done as f64 * 100. / p.total as f64);
         }

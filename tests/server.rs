@@ -1,173 +1,110 @@
-use std::path::{Path, PathBuf};
+//! Exercise the real process supervisor with a disposable Unix HTTP worker.
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
-use voicetype::dictation::ports::{Command, ServerRequest};
-use voicetype::server::{Server, supervise};
+use voicetype::config::Paths;
+use voicetype::server::{Model, State};
 
-struct Fake {
-    dir: tempfile::TempDir,
-    port: u16,
+struct Fixture {
+    home: tempfile::TempDir,
+    model: Model,
 }
 
-impl Fake {
-    /// `body` runs in the script before the HTTP server starts. `loaded` picks the reported status.
-    fn new(body: &str, loaded: bool) -> Fake {
-        let dir = tempfile::tempdir().unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let status = if loaded { "loaded" } else { "loading" };
-        std::fs::create_dir_all(dir.path().join("www/v1")).unwrap();
-        std::fs::write(
-            dir.path().join("www/v1/models"),
-            format!(r#"{{"data":[{{"id":"asr","status":{{"value":"{status}"}}}}]}}"#),
-        )
-        .unwrap();
-        let script = dir.path().join("serve.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/usr/bin/env bash\necho $$ >> {pids}\n{body}\nexec python3 -I -m http.server {port} --bind 127.0.0.1 --directory {www}\n",
-                pids = dir.path().join("pids").display(),
-                www = dir.path().join("www").display()
+fn script(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+impl Fixture {
+    fn new(gpu: bool, behavior: &str) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::resolve(Some(home.path().into())).unwrap();
+        let inference = home.path().join("inference");
+        script(&inference.join("vendor/cpu/llama-server"), "#!/bin/sh\nexit 0\n");
+        if gpu {
+            script(&inference.join("vendor/vulkan/llama-server"), "#!/bin/sh\necho Vulkan0\n");
+        }
+        script(
+            &inference.join("serve.sh"),
+            &format!(
+                r#"#!/bin/bash
+cd "$(dirname "$0")"
+echo "$1 $$" >> attempts
+{behavior}
+exec python3 -I - "$4" <<'PY'
+import http.server, socketserver, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == '/health' else 404)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+socketserver.UnixStreamServer(sys.argv[1], Handler).serve_forever()
+PY
+"#
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        Fake { dir, port }
+        );
+        let model = Model::new(paths, home.path().join("private.sock"));
+        Self { home, model }
     }
 
-    fn server(&self, load_timeout: Duration) -> Server {
-        Server {
-            script: self.dir.path().join("serve.sh"),
-            models: self.dir.path().into(),
-            cache: self.dir.path().into(),
-            backend: voicetype::provision::Backend::Cpu,
-            fallback: false,
-            address: format!("127.0.0.1:{}", self.port),
-            load_timeout,
-            poll: Duration::from_millis(100),
-        }
+    fn attempts(&self) -> String {
+        fs::read_to_string(self.home.path().join("inference/attempts")).unwrap()
     }
-
-    fn pids(&self) -> Vec<i32> {
-        std::fs::read_to_string(self.dir.path().join("pids"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| l.parse().unwrap())
-            .collect()
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
+    fn pid(&self) -> u32 {
+        self.attempts().split_whitespace().last().unwrap().parse().unwrap()
     }
 }
 
-fn alive(pid: i32) -> bool {
-    // a zombie still has a /proc entry; its state is Z
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.split_whitespace().nth(2).is_some_and(|st| st == "Z"))
+async fn wait(rx: &mut tokio::sync::watch::Receiver<State>, expected: State) {
+    timeout(Duration::from_secs(8), rx.wait_for(|s| *s == expected)).await.unwrap().unwrap();
 }
 
-fn pid_in(path: &Path) -> i32 {
-    std::fs::read_to_string(path).unwrap().trim().parse().unwrap()
+#[tokio::test]
+async fn simultaneous_recordings_share_one_worker_and_recover_after_a_crash() {
+    let f = Fixture::new(false, "");
+    let (mut first, mut second) = tokio::join!(f.model.acquire(), f.model.acquire());
+    wait(&mut first, State::Ready).await;
+    wait(&mut second, State::Ready).await;
+    assert_eq!(f.attempts().lines().count(), 1);
+    let pid = f.pid();
+    assert!(std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
+    wait(&mut first, State::Failed).await;
+    wait(&mut second, State::Failed).await;
+    let mut fresh = f.model.acquire().await;
+    wait(&mut fresh, State::Ready).await;
+    assert_ne!(f.pid(), pid);
+    assert_eq!(f.attempts().lines().count(), 2);
+    f.model.unload().await;
+    assert!(!Path::new(&format!("/proc/{}", f.pid())).exists());
 }
 
-struct Running {
-    requests: mpsc::UnboundedSender<ServerRequest>,
-    commands: mpsc::UnboundedReceiver<Command>,
-    shutdown: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
+#[tokio::test]
+async fn failed_gpu_start_retries_on_cpu_only_in_automatic_mode() {
+    let f = Fixture::new(true, r#"if [ "$1" = vulkan ]; then exit 1; fi"#);
+    let mut lease = f.model.acquire().await;
+    wait(&mut lease, State::Ready).await;
+    let attempts = f.attempts();
+    assert!(attempts.starts_with("vulkan ") && attempts.contains("\ncpu "));
+    f.model.unload().await;
+    fs::create_dir_all(f.home.path().join("state")).unwrap();
+    fs::write(f.home.path().join("state/runtime.toml"), "backend = 'vulkan'").unwrap();
+    let mut explicit = f.model.acquire().await;
+    wait(&mut explicit, State::Failed).await;
+    assert_eq!(f.attempts().lines().count(), 3);
+    f.model.unload().await;
 }
 
-fn start(server: Server) -> Running {
-    let (requests, req_rx) = mpsc::unbounded_channel();
-    let (cmd_tx, commands) = mpsc::unbounded_channel();
-    let shutdown = CancellationToken::new();
-    let task = tokio::spawn(supervise(server, req_rx, cmd_tx, shutdown.clone()));
-    Running { requests, commands, shutdown, task }
-}
-
-impl Running {
-    async fn next(&mut self) -> String {
-        let c = timeout(Duration::from_secs(10), self.commands.recv()).await.expect("no command").unwrap();
-        format!("{c:?}")
-    }
-
-    async fn quiet(&mut self, d: Duration) {
-        if let Ok(Some(c)) = timeout(d, self.commands.recv()).await {
-            panic!("unexpected {c:?}");
-        }
-    }
-
-    async fn quit(self) {
-        self.shutdown.cancel();
-        timeout(Duration::from_secs(10), self.task).await.expect("supervisor did not stop").unwrap();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn reports_ready_once_asr_is_loaded() {
-    let fake = Fake::new("", true);
-    let mut s = start(fake.server(Duration::from_secs(10)));
-    assert_eq!(s.next().await, "ServerReady");
-    s.quiet(Duration::from_millis(400)).await;
-    s.quit().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn reports_an_exit_by_itself() {
-    let fake = Fake::new("sleep 0.3; exit 3", true);
-    let mut s = start(fake.server(Duration::from_secs(10)));
-    assert_eq!(s.next().await, "ServerExited");
-    s.quit().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn restart_stops_the_group_and_starts_again_without_reporting_the_exit() {
-    let fake = Fake::new(&format!("sleep 300 & echo $! > {}", "$(dirname $0)/child"), true);
-    let mut s = start(fake.server(Duration::from_secs(10)));
-    assert_eq!(s.next().await, "ServerReady");
-    let first = fake.pids()[0];
-    let child = pid_in(&fake.path("child"));
-    s.requests.send(ServerRequest::Restart).unwrap();
-    assert_eq!(s.next().await, "ServerReady");
-    assert!(!alive(first), "old server still running");
-    assert!(!alive(child), "old server's child still running");
-    assert_eq!(fake.pids().len(), 2);
-    s.quit().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_load_that_never_finishes_is_killed_and_reported() {
-    let fake = Fake::new("", false);
-    let mut s = start(fake.server(Duration::from_millis(800)));
-    assert_eq!(s.next().await, "ServerExited");
-    assert!(!alive(fake.pids()[0]));
-    s.quit().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn quitting_stops_the_whole_group() {
-    let fake = Fake::new(&format!("sleep 300 & echo $! > {}", "$(dirname $0)/child"), true);
-    let mut s = start(fake.server(Duration::from_secs(10)));
-    assert_eq!(s.next().await, "ServerReady");
-    let pid = fake.pids()[0];
-    let child = pid_in(&fake.path("child"));
-    s.quit().await;
-    assert!(!alive(pid));
-    assert!(!alive(child));
-    assert!(!fake.path("server.log").exists(), "raw engine output stays out of persistent logs");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn retries_failed_gpu_start_on_cpu() {
-    let fake = Fake::new(r#"if [ "$1" = vulkan ]; then exit 1; fi"#, true);
-    let mut server = fake.server(Duration::from_secs(10));
-    server.backend = voicetype::provision::Backend::Vulkan;
-    server.fallback = true;
-    let mut running = start(server);
-    assert_eq!(running.next().await, "ServerReady");
-    assert_eq!(fake.pids().len(), 2);
-    running.quit().await;
+#[tokio::test]
+async fn a_failed_start_releases_every_waiter() {
+    let f = Fixture::new(false, "exit 1");
+    let (mut a, mut b) = tokio::join!(f.model.acquire(), f.model.acquire());
+    wait(&mut a, State::Failed).await;
+    wait(&mut b, State::Failed).await;
+    assert_eq!(f.attempts().lines().count(), 1);
+    f.model.unload().await;
 }

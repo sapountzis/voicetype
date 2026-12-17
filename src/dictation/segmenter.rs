@@ -2,7 +2,6 @@
 //! A piece with no confident speech is not sent, since the model would answer it with a stray "um".
 
 use std::path::Path;
-use std::sync::Arc;
 
 use ort::session::Session;
 use ort::value::Tensor;
@@ -64,9 +63,8 @@ impl Segmenter {
         }
         if self.piece.len() >= MAX {
             let start = self.piece.len() - LOOKBACK;
-            let cut = (start..self.piece.len())
-                .min_by(|&a, &b| self.piece[a].1.total_cmp(&self.piece[b].1))
-                .expect("lookback is not empty");
+            let cut =
+                (start..self.piece.len()).min_by(|&a, &b| self.piece[a].1.total_cmp(&self.piece[b].1)).expect("lookback is not empty");
             let rest = self.piece.split_off(cut + 1);
             let done = std::mem::replace(&mut self.piece, rest);
             self.silence = self.silence.min(self.piece.len());
@@ -98,28 +96,24 @@ fn samples(piece: &[(Frame, f32)]) -> Vec<f32> {
 
 /// Loads ONNX Runtime once. Each frame goes in with the last 64 samples of the one before, as the model
 /// expects; without them its probabilities are much weaker on quiet speech.
-pub fn silero(onnxruntime: &Path, model: &Path) -> anyhow::Result<Arc<dyn Fn() -> Vad + Send + Sync>> {
+pub fn detector(onnxruntime: &Path, model: &Path) -> anyhow::Result<Vad> {
     const CONTEXT: usize = 64;
-    ort::init_from(onnxruntime.display()).commit()?;
-    let model = model.to_owned();
-    let build = move || -> anyhow::Result<Vad> {
-        let mut session = Session::builder()?.commit_from_file(&model)?;
-        let mut state = vec![0f32; 2 * 128];
-        let mut input = vec![0f32; CONTEXT + FRAME_LEN];
-        Ok(Box::new(move |frame: &Frame| {
-            input.copy_within(FRAME_LEN.., 0); // the previous frame's last 64 samples
-            input[CONTEXT..].copy_from_slice(frame);
-            let outputs = session.run(ort::inputs![
-                "input" => Tensor::from_array(([1, CONTEXT + FRAME_LEN], input.clone()))?,
-                "state" => Tensor::from_array(([2, 1, 128], std::mem::take(&mut state)))?,
-                "sr" => Tensor::from_array(([1], vec![SAMPLE_RATE as i64]))?,
-            ])?;
-            state = outputs["stateN"].try_extract_tensor::<f32>()?.1.to_vec();
-            Ok(outputs["output"].try_extract_tensor::<f32>()?.1[0])
-        }))
-    };
-    let _ = build()?; // loads the model now, so a broken install fails at startup
-    Ok(Arc::new(move || build().expect("built once at startup")))
+    static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    anyhow::ensure!(*INIT.get_or_init(|| ort::init_from(onnxruntime.display()).commit().is_ok()), "Cannot initialize detector");
+    let mut session = Session::builder()?.with_intra_threads(1)?.commit_from_file(model)?;
+    let mut state = vec![0f32; 2 * 128];
+    let mut input = vec![0f32; CONTEXT + FRAME_LEN];
+    Ok(Box::new(move |frame: &Frame| {
+        input.copy_within(FRAME_LEN.., 0); // the previous frame's last 64 samples
+        input[CONTEXT..].copy_from_slice(frame);
+        let outputs = session.run(ort::inputs![
+            "input" => Tensor::from_array(([1, CONTEXT + FRAME_LEN], input.clone()))?,
+            "state" => Tensor::from_array(([2, 1, 128], std::mem::take(&mut state)))?,
+            "sr" => Tensor::from_array(([1], vec![SAMPLE_RATE as i64]))?,
+        ])?;
+        state = outputs["stateN"].try_extract_tensor::<f32>()?.1.to_vec();
+        Ok(outputs["output"].try_extract_tensor::<f32>()?.1[0])
+    }))
 }
 
 /// Loudness of a frame for the level meter, 0 to 1.

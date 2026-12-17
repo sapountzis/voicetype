@@ -16,6 +16,7 @@ Start in a fresh checkout. Run `./setup --help` for system requirements. The bui
 ./setup --yes --build-only
 ./cargo.sh test --locked
 bash tests/setup.sh
+./tests/profiles.sh
 node --test tests/diagnostics.js
 ```
 
@@ -25,7 +26,7 @@ For changes to the installer or packages, also run the [local release checks](do
 
 To try the desktop app in this checkout, run `./run.sh` in X11 and complete the welcome screen. You can point **Advanced options** at an existing [model folder](docs/installation.md#desktop).
 
-The optional [desktop test](tests/desktop.sh) exercises the hotkey, recording, paste, cancellation and settings using a fixture microphone. Its header lists extra dependencies. Run it in a disposable checkout with speech files provisioned and a scratch home. It writes history, settings, recordings and screenshots during the test.
+Follow the [integration test guide](docs/service.md#verification) for changes to dictation, History or the service. Provision speech files first. The [desktop test](tests/desktop.sh) uses a private X display, audio server, fixture microphone and scratch profile under `target/`. Its header lists extra dependencies.
 
 ## Submit a change
 

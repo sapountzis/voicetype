@@ -22,21 +22,17 @@ pub struct Tray<R: Runtime> {
 
 fn status(phase: Phase) -> &'static str {
     match phase {
-        Phase::Starting => "Loading model…",
         Phase::Idle => "Ready",
         Phase::Recording => "Recording",
         Phase::Transcribing => "Transcribing…",
-        Phase::ServerDown => "Server down",
     }
 }
 
 fn icon(phase: Phase) -> Image<'static> {
     let bytes: &[u8] = match phase {
-        Phase::Starting => include_bytes!("../../icons/tray-starting.png"),
         Phase::Idle => include_bytes!("../../icons/tray-idle.png"),
         Phase::Recording => include_bytes!("../../icons/tray-recording.png"),
         Phase::Transcribing => include_bytes!("../../icons/tray-transcribing.png"),
-        Phase::ServerDown => include_bytes!("../../icons/tray-serverdown.png"),
     };
     Image::from_bytes(bytes).expect("bundled tray icon")
 }
@@ -44,8 +40,8 @@ fn icon(phase: Phase) -> Image<'static> {
 impl<R: Runtime> Tray<R> {
     /// `files` is where the tray writes its icon files (state/tray/).
     pub fn create(app: &AppHandle<R>, files: &Path, on_action: impl Fn(&AppHandle<R>, Action) + Send + Sync + 'static) -> tauri::Result<Self> {
-        let status = MenuItem::with_id(app, "status", status(Phase::Starting), false, None::<&str>)?;
-        let retry = MenuItem::with_id(app, "retry", "Retry last", false, None::<&str>)?;
+        let status = MenuItem::with_id(app, "status", status(Phase::Idle), false, None::<&str>)?;
+        let retry = MenuItem::with_id(app, "retry", "Retry desktop", true, None::<&str>)?;
         let menu = Menu::with_items(
             app,
             &[
@@ -53,13 +49,13 @@ impl<R: Runtime> Tray<R> {
                 &PredefinedMenuItem::separator(app)?,
                 &MenuItem::with_id(app, "open", "Open voicetype", true, None::<&str>)?,
                 &retry,
-                &MenuItem::with_id(app, "restart", "Restart server", true, None::<&str>)?,
+                &MenuItem::with_id(app, "restart", "Restart model", true, None::<&str>)?,
                 &PredefinedMenuItem::separator(app)?,
                 &MenuItem::with_id(app, "quit", "Quit voicetype", true, None::<&str>)?,
             ],
         )?;
         let icon = TrayIconBuilder::with_id("voicetype")
-            .icon(icon(Phase::Starting))
+            .icon(icon(Phase::Idle))
             .menu(&menu)
             .temp_dir_path(files)
             .on_menu_event(move |app, event| {
@@ -89,7 +85,7 @@ mod tests {
 
     #[test]
     fn every_phase_has_its_icon_and_status_line() {
-        for p in [Phase::Starting, Phase::Idle, Phase::Recording, Phase::Transcribing, Phase::ServerDown] {
+        for p in [Phase::Idle, Phase::Recording, Phase::Transcribing] {
             assert_eq!(icon(p).width(), 44);
             assert!(!status(p).is_empty());
         }

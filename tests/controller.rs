@@ -1,4 +1,4 @@
-//! The controller with a real session and segmenter, and fake audio, VAD, transcriber and output.
+//! Desktop input, cancellation and delivery against a recording service test double.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -9,7 +9,6 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::timeout;
 use voicetype::dictation::ports::*;
 use voicetype::dictation::{Channels, Controller, Deps};
-use voicetype::history::History;
 
 const SPEECH: f32 = 0.1;
 
@@ -100,6 +99,54 @@ impl TextOutput for FakeOutput {
     }
 }
 
+struct FakeService {
+    transcriber: Arc<FakeTranscriber>,
+    history: Arc<Mutex<Vec<Dictation>>>,
+}
+
+#[async_trait]
+impl SpeechService for FakeService {
+    async fn restart(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn dictate(
+        &self,
+        mut frames: Frames,
+        voice: watch::Sender<Voice>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Dictation, Failure> {
+        let work = async {
+            let mut duration = Duration::ZERO;
+            let mut speech = false;
+            while let Some(frame) = frames.recv().await {
+                let frame = frame.map_err(|_| Failure::Microphone)?;
+                let level = voicetype::dictation::segmenter::level(&frame);
+                speech |= level > 0.;
+                voice.send_replace(Voice { level, speaking: speech });
+                duration += Duration::from_millis(32);
+            }
+            let mut text = String::new();
+            if speech {
+                let reply = self.transcriber.transcribe(&[], &[]).await.map_err(|e| match e {
+                    TranscribeError::ServerUnreachable => Failure::Server,
+                    _ => Failure::Transcription,
+                })?;
+                text = voicetype::dictation::pipeline::snapshot(&[reply]);
+                if !text.is_empty() {
+                    self.history.lock().unwrap().insert(0, Dictation { text: text.clone(), duration });
+                }
+            }
+            Ok(Dictation { text, duration })
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Failure::Server),
+            result = work => result,
+        }
+    }
+}
+
 struct Setup {
     mic: FakeAudio,
     last: FakeAudio,
@@ -123,32 +170,25 @@ struct App {
     phase: watch::Receiver<Phase>,
     voice: watch::Receiver<Voice>,
     notices: mpsc::UnboundedReceiver<Notice>,
-    server: mpsc::UnboundedReceiver<ServerRequest>,
+
     transcriber: Arc<FakeTranscriber>,
     output: Arc<FakeOutput>,
-    history: Arc<Mutex<History>>,
-    _dir: tempfile::TempDir,
+    history: Arc<Mutex<Vec<Dictation>>>,
 }
 
 impl Setup {
     fn start(self) -> App {
-        let dir = tempfile::tempdir().unwrap();
-        let vocabulary = dir.path().join("vocabulary.txt");
-        std::fs::write(&vocabulary, "Tauri\n# comment\nSilero\n").unwrap();
         let transcriber = Arc::new(self.transcriber);
         let output = Arc::new(self.output);
-        let history = Arc::new(Mutex::new(History::in_memory().unwrap()));
-        let (controller, Channels { commands, phase, voice, notices, server }) = Controller::new(Deps {
+        let history = Arc::new(Mutex::new(Vec::new()));
+        let (controller, Channels { commands, phase, voice, notices }) = Controller::new(Deps {
             microphone: Arc::new(self.mic),
             last_recording: Arc::new(self.last),
-            transcriber: transcriber.clone(),
+            speech: Arc::new(FakeService { history: history.clone(), transcriber: transcriber.clone() }),
             output: output.clone(),
-            history: history.clone(),
-            vad: Arc::new(|| Box::new(|f: &Frame| Ok(if f[0] != 0.0 { 0.9 } else { 0.0 }))),
-            vocabulary,
         });
         tokio::spawn(controller.run());
-        App { commands, phase, voice, notices, server, transcriber, output, history, _dir: dir }
+        App { commands, phase, voice, notices, transcriber, output, history }
     }
 }
 
@@ -177,16 +217,13 @@ impl App {
     }
 
     fn saved(&self) -> Vec<String> {
-        self.history.lock().unwrap().list().unwrap().into_iter().map(|e| e.text).collect()
+        self.history.lock().unwrap().iter().map(|e| e.text.clone()).collect()
     }
 }
 
 impl Setup {
     async fn ready_app(self) -> App {
-        let mut app = self.start();
-        app.send(Command::ServerReady);
-        app.wait(Phase::Idle).await;
-        app
+        self.start()
     }
 }
 
@@ -198,30 +235,13 @@ fn error(s: &str) -> Notice {
 }
 
 #[tokio::test]
-async fn starts_in_starting_and_says_model_loading() {
+async fn cold_start_captures_immediately_without_a_model_ready_signal() {
     let mut app = Setup::default().start();
-    assert_eq!(*app.phase.borrow(), Phase::Starting);
+    assert_eq!(*app.phase.borrow(), Phase::Idle);
     app.send(Command::Toggle);
-    assert_eq!(app.notice().await, info("Model loading…"));
-    app.send(Command::ServerReady);
+    app.wait(Phase::Recording).await;
+    app.send(Command::Cancel(CancelSource::Hotkey));
     app.wait(Phase::Idle).await;
-}
-
-#[tokio::test]
-async fn server_exit_while_starting_goes_to_server_down_which_says_so() {
-    let mut app = Setup::default().start();
-    app.send(Command::ServerExited);
-    app.wait(Phase::ServerDown).await;
-    app.settle_silent().await;
-    app.send(Command::Toggle);
-    assert_eq!(app.notice().await, error("Server down · restart in tray"));
-}
-
-#[tokio::test]
-async fn server_exit_in_idle_is_silent() {
-    let mut app = App::ready().await;
-    app.send(Command::ServerExited);
-    app.wait(Phase::ServerDown).await;
     app.settle_silent().await;
 }
 
@@ -235,28 +255,23 @@ async fn a_dictation_is_saved_then_pasted_into_the_target_window() {
     // the notice is sent before the phase changes, so it is already waiting
     assert_eq!(app.notices.try_recv().ok(), Some(Notice::Done));
     assert_eq!(app.output.delivered.lock().unwrap().clone(), vec![("hello world".to_string(), target())]);
-    let entries = app.history.lock().unwrap().list().unwrap();
+    let entries = app.history.lock().unwrap();
     assert_eq!(entries[0].text, "hello world");
-    assert_eq!(entries[0].duration_ms, 20 * 32);
-    assert_eq!(app.transcriber.calls.lock().unwrap()[0], ["Tauri", "Silero"], "vocabulary from the file");
+    assert_eq!(entries[0].duration.as_millis(), 20 * 32);
 }
 
 #[tokio::test]
 async fn the_session_publishes_level_and_speaking() {
     let mut app = App::ready().await;
     app.send(Command::Toggle);
-    timeout(Duration::from_secs(2), app.voice.wait_for(|v| v.speaking && v.level > 0.09))
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(Duration::from_secs(2), app.voice.wait_for(|v| v.speaking && v.level > 0.09)).await.unwrap().unwrap();
 }
 
 #[tokio::test]
 async fn ctrl_space_while_transcribing_is_ignored() {
     let gate = Arc::new(Notify::new());
-    let mut app = Setup { transcriber: FakeTranscriber { gate: Some(gate.clone()), ..Default::default() }, ..Default::default() }
-        .ready_app()
-        .await;
+    let mut app =
+        Setup { transcriber: FakeTranscriber { gate: Some(gate.clone()), ..Default::default() }, ..Default::default() }.ready_app().await;
     app.send(Command::Toggle);
     app.send(Command::Toggle);
     app.wait(Phase::Transcribing).await;
@@ -284,9 +299,8 @@ async fn esc_while_recording_cancels_silently() {
 #[tokio::test]
 async fn esc_while_transcribing_drops_the_late_result() {
     let gate = Arc::new(Notify::new());
-    let mut app = Setup { transcriber: FakeTranscriber { gate: Some(gate.clone()), ..Default::default() }, ..Default::default() }
-        .ready_app()
-        .await;
+    let mut app =
+        Setup { transcriber: FakeTranscriber { gate: Some(gate.clone()), ..Default::default() }, ..Default::default() }.ready_app().await;
     app.send(Command::Toggle);
     app.send(Command::Toggle);
     app.wait(Phase::Transcribing).await;
@@ -311,9 +325,8 @@ async fn a_result_from_an_old_session_is_dropped() {
 
 #[tokio::test]
 async fn silence_only_says_nothing_heard_and_saves_nothing() {
-    let mut app = Setup { mic: FakeAudio { frames: Some(vec![[0.0; FRAME_LEN]; 50]), end: End::Guard }, ..Default::default() }
-        .ready_app()
-        .await;
+    let mut app =
+        Setup { mic: FakeAudio { frames: Some(vec![[0.0; FRAME_LEN]; 50]), end: End::Guard }, ..Default::default() }.ready_app().await;
     app.send(Command::Toggle);
     app.send(Command::Toggle);
     app.wait(Phase::Idle).await;
@@ -383,26 +396,16 @@ async fn a_failed_piece_says_transcription_failed() {
 }
 
 #[tokio::test]
-async fn an_unreachable_server_then_its_exit_gives_one_message() {
+async fn an_unreachable_service_leaves_the_next_hotkey_usable() {
     let t = FakeTranscriber { replies: Mutex::new(VecDeque::from([Err(TranscribeError::ServerUnreachable)])), ..Default::default() };
     let mut app = Setup { transcriber: t, ..Default::default() }.ready_app().await;
     app.send(Command::Toggle);
     app.send(Command::Toggle);
-    assert_eq!(app.notice().await, error("Server stopped · restart in tray"));
+    assert_eq!(app.notice().await, error("Speech unavailable · retry in tray"));
     app.wait(Phase::Idle).await;
-    app.send(Command::ServerExited);
-    app.wait(Phase::ServerDown).await;
-    app.settle_silent().await;
-}
-
-#[tokio::test]
-async fn server_exit_during_a_dictation_cancels_it_and_says_so() {
-    let mut app = App::ready().await;
     app.send(Command::Toggle);
-    app.wait(Phase::Recording).await;
-    app.send(Command::ServerExited);
-    assert_eq!(app.notice().await, error("Server stopped · restart in tray"));
-    app.wait(Phase::ServerDown).await;
+    app.send(Command::Toggle);
+    assert_eq!(app.notice().await, Notice::Done);
 }
 
 #[tokio::test]
@@ -415,21 +418,15 @@ async fn a_failed_paste_keeps_the_text_in_history() {
 }
 
 #[tokio::test]
-async fn restart_server_in_any_phase_cancels_and_asks_server_rs() {
+async fn restart_never_discards_an_active_recording() {
     let mut app = App::ready().await;
     app.send(Command::Toggle);
     app.wait(Phase::Recording).await;
     app.send(Command::RestartServer);
-    app.wait(Phase::Starting).await;
-    assert_eq!(app.server.recv().await, Some(ServerRequest::Restart));
-    app.settle_silent().await;
-    assert!(app.saved().is_empty());
-
-    app.send(Command::ServerExited);
-    app.wait(Phase::ServerDown).await;
-    app.send(Command::RestartServer);
-    app.wait(Phase::Starting).await;
-    assert_eq!(app.server.recv().await, Some(ServerRequest::Restart));
+    assert!(matches!(app.notice().await, Notice::Warn(_)));
+    assert_eq!(*app.phase.borrow(), Phase::Recording);
+    app.send(Command::Toggle);
+    assert_eq!(app.notice().await, Notice::Done);
 }
 
 #[tokio::test]
@@ -467,8 +464,7 @@ async fn diagnostics_link_attempts_and_exclude_input_even_at_trace_level() {
     // subscriber so their first use of a callsite cannot disable it for this test.
     tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::new()).unwrap();
     let file = tempfile::NamedTempFile::new().unwrap();
-    let sub = tracing_subscriber::fmt().with_ansi(false).with_max_level(tracing::Level::TRACE)
-        .with_writer(file.reopen().unwrap()).finish();
+    let sub = tracing_subscriber::fmt().with_ansi(false).with_max_level(tracing::Level::TRACE).with_writer(file.reopen().unwrap()).finish();
     let _guard = tracing::subscriber::set_default(sub);
     let mut app = App::ready().await;
     app.send(Command::Toggle);
@@ -487,7 +483,9 @@ async fn diagnostics_link_attempts_and_exclude_input_even_at_trace_level() {
     app.wait(Phase::Idle).await;
 
     let log = std::fs::read_to_string(file.path()).unwrap();
-    for (id, event) in [(1, "cancelled"), (1, "stale_result"), (2, "transcription.piece"), (2, "delivered"), (3, "transcription.failed")] {
+    for (id, event) in
+        [(1, "cancelled"), (1, "stale_result"), (2, "transcription.completed"), (2, "delivered"), (3, "transcription.failed")]
+    {
         assert!(log.lines().any(|l| l.contains(&format!("session={id}")) && l.contains(event)), "missing {id} {event}");
     }
     assert_eq!(log.matches("dictation.finished").count(), 3);

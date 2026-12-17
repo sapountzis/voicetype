@@ -93,6 +93,12 @@ install_voice_type() {
   tar -xzf "$tmp/$archive" -C "$stage"
   "$stage/app/voicetype" --version >&2 || fail "Missing shared libraries. Install the .deb package for dependency resolution."
   (cd "$stage/app" && sha256sum --check --quiet runtime.sha256)
+  [ -x "$stage/app/voicetyped" ] || fail "Incomplete Voice Type archive"
+  if [ -x "$root/app/voicetyped" ]; then
+    exec 8<"$root/app"
+    flock -n 8 || fail "Quit Voice Type from the tray before updating."
+    if "$portable"; then "$root/run.sh" --drain; else "$root/app/voicetype" --drain; fi
+  fi
   previous=$(readlink "$root/app" || true)
   release=$(mktemp -d "$root/release-XXXXXXXX")
   mv -T "$stage/app" "$release"
@@ -119,7 +125,10 @@ EOF
     release-????????) case "$previous" in *[!a-zA-Z0-9-]*) ;; *) rm -rf "$root/$previous" ;; esac ;;
   esac
   echo "Installed $launcher" >&2
-  if "$app_only"; then return 0; fi
+  if "$app_only"; then
+    "$launcher" --refresh
+    return 0
+  fi
   set -- setup
   if [ -n "$backend" ]; then set -- "$@" --backend "$backend"; fi
   if "$unattended"; then set -- "$@" --non-interactive; fi

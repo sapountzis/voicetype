@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use voicetype::dictation::ports::{FRAME_LEN, Frame, SAMPLE_RATE};
-use voicetype::dictation::segmenter::{Segmenter, silero};
+use voicetype::dictation::segmenter::{Segmenter, detector};
 
 fn vendor(file: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor").join(file)
@@ -20,7 +20,7 @@ fn silence(seconds: f32) -> Vec<f32> {
 
 /// Each piece's length in seconds.
 fn pieces(samples: &[f32]) -> Vec<f32> {
-    let mut vad = silero(&vendor("onnxruntime/libonnxruntime.so.1.22.0"), &vendor("silero/silero_vad-6.3.onnx")).unwrap()();
+    let mut vad = detector(&vendor("onnxruntime/libonnxruntime.so.1.22.0"), &vendor("silero/silero_vad-6.3.onnx")).unwrap();
     let mut seg = Segmenter::new();
     let mut out = vec![];
     for chunk in samples.chunks(FRAME_LEN) {

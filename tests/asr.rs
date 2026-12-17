@@ -9,16 +9,15 @@ fn jfk() -> Vec<f32> {
 }
 
 #[tokio::test]
-async fn a_closed_port_is_server_unreachable() {
-    // nothing listens on port 9 (discard)
-    let r = Asr::new("127.0.0.1:9").transcribe(&[0.0; 1600], &[]).await;
+async fn a_missing_socket_is_server_unreachable() {
+    let r = Asr::new(&tempfile::tempdir().unwrap().path().join("missing.sock")).transcribe(&[0.0; 1600], &[]).await;
     assert!(matches!(r, Err(TranscribeError::ServerUnreachable)), "{r:?}");
 }
 
 #[tokio::test]
 #[ignore = "needs inference/serve.sh running"]
 async fn transcribes_speech_with_the_running_server() {
-    let text = Asr::new(voicetype::config::SERVER).transcribe(&jfk(), &["Americans".into()]).await.unwrap();
+    let text = Asr::new(Path::new(&std::env::var("ASR_SOCKET").unwrap())).transcribe(&jfk(), &["Americans".into()]).await.unwrap();
     assert!(text.to_lowercase().contains("ask not what your country can do for you"), "{text}");
 }
 
@@ -26,16 +25,16 @@ async fn transcribes_speech_with_the_running_server() {
 #[ignore = "needs inference/serve.sh running"]
 async fn pieces_are_as_accurate_as_one_pass() {
     use voicetype::dictation::ports::{FRAME_LEN, Frame};
-    use voicetype::dictation::segmenter::{Segmenter, silero};
+    use voicetype::dictation::segmenter::{Segmenter, detector};
     use voicetype::dictation::transcript;
 
     let speech = jfk();
     let samples = [speech.clone(), vec![0.0; 32_000], speech].concat();
-    let asr = Asr::new(voicetype::config::SERVER);
+    let asr = Asr::new(Path::new(&std::env::var("ASR_SOCKET").unwrap()));
     let whole = asr.transcribe(&samples, &[]).await.unwrap();
 
     let vendor = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor");
-    let mut vad = silero(&vendor.join("onnxruntime/libonnxruntime.so.1.22.0"), &vendor.join("silero/silero_vad-6.3.onnx")).unwrap()();
+    let mut vad = detector(&vendor.join("onnxruntime/libonnxruntime.so.1.22.0"), &vendor.join("silero/silero_vad-6.3.onnx")).unwrap();
     let mut seg = Segmenter::new();
     let mut pieces = vec![];
     for chunk in samples.chunks(FRAME_LEN) {

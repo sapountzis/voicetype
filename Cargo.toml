@@ -3,15 +3,46 @@ name = "voicetype"
 version = "0.1.1"
 edition = "2024"
 publish = false
+default-run = "voicetype"
 license-file = "LICENSE"
 
+[[bin]]
+name = "voicetype"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:auto-launch",
+    "dep:cpal",
+    "dep:enigo",
+    "dep:tauri",
+    "dep:tauri-plugin-clipboard-manager",
+    "dep:tauri-plugin-single-instance",
+    "dep:tauri-plugin-window-state",
+    "dep:x11rb",
+    "dep:xkeysym",
+    "dep:tauri-build",
+]
+
 [dependencies]
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
+tonic = "0.14"
+prost = "0.14"
+tonic-prost = "0.14"
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+sd-notify = "0.4"
+rustix = { version = "1", features = ["process", "net"] }
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
 anyhow = "1.0.105"
 async-trait = "0.1.92"
-auto-launch = "0.6.0"
+auto-launch = { optional = true, version = "0.6.0" }
 base64 = "0.23.1"
-cpal = "0.18.2"
-enigo = "0.6.1"
+cpal = { optional = true, version = "0.18.2" }
+enigo = { optional = true, version = "0.6.1" }
 hound = "3.5.1"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }
 process-wrap = { version = "11.0.0", features = ["tokio1", "propagate-thread-death"] }
@@ -20,21 +51,24 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
-tauri-plugin-clipboard-manager = "2.5.0"
-tauri-plugin-single-instance = "2.5.5"
-tauri-plugin-window-state = "2.5.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
+tauri = { optional = true, version = "2.13.0", features = ["tray-icon", "image-png"] }
+tauri-plugin-clipboard-manager = { optional = true, version = "2.5.0" }
+tauri-plugin-single-instance = { optional = true, version = "2.5.5" }
+tauri-plugin-window-state = { optional = true, version = "2.5.0" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "signal"] }
 tokio-util = "0.7.20"
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = "0.3.23"
-x11rb = { version = "0.14.0", features = ["xkb"] }
-xkeysym = "0.2.1"
+x11rb = { optional = true, version = "0.14.0", features = ["xkb"] }
+xkeysym = { optional = true, version = "0.2.1" }
 
 [build-dependencies]
-tauri-build = "2.8.0"
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3"
+tauri-build = { optional = true, version = "2.8.0" }
 
 [dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
 tempfile = "3.27.0"

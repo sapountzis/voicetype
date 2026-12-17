@@ -1,0 +1,30 @@
+syntax = "proto3";
+package voicetype.management;
+service Management {
+  rpc Status(Empty) returns (StatusReport);
+  rpc Watch(Empty) returns (stream StatusReport);
+  rpc List(Page) returns (Entries);
+  rpc Delete(EntryId) returns (Empty);
+  rpc ReadVocabulary(Empty) returns (Vocabulary);
+  rpc WriteVocabulary(Vocabulary) returns (Empty);
+  rpc Restart(Empty) returns (Empty);
+  rpc Drain(Empty) returns (Empty);
+}
+message Empty {}
+message StatusReport {
+  uint64 revision = 1;
+  bool busy = 2;
+  bool ready = 3;
+  bytes profile = 4;
+}
+message Page { int64 before = 1; }
+message EntryId { int64 id = 1; }
+message Entry {
+  int64 id = 1;
+  int64 time = 2;
+  string text = 3;
+  int64 duration_ms = 4;
+  bool desktop = 5;
+}
+message Entries { repeated Entry entries = 1; }
+message Vocabulary { string content = 1; }

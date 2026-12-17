@@ -35,20 +35,49 @@ function countLabel(n, noun) {
   return `${n} ${noun}${n === 1 ? "" : "s"}`;
 }
 
+let refresh = 0;
+const issues = new Map();
+function report(area, message) {
+  if (message) issues.set(area, message);
+  else issues.delete(area);
+  $("service-message").textContent = [...issues.values()][0] ?? "";
+  $("service-error").hidden = !issues.size;
+}
+
+$("reload").onclick = () => {
+  loadHistory(false);
+  loadSettings();
+};
+
 async function loadHistory(fresh) {
+  const generation = ++refresh;
   const before = entries[0]?.id;
+  let open;
   try {
-    entries = await invoke("history_list");
+    const updated = await invoke("history_list");
+    if (generation !== refresh) return;
+    open = current();
+    entries = updated;
+    report("history", null);
   } catch {
-    return; // The Rust command records the database failure.
+    if (generation === refresh) report("history", "History unavailable. Check the speech service and retry.");
+    return;
   }
   const top = entries[0]?.id;
-  const arrived = fresh && top !== undefined && top !== before;
-  if (arrived && (selected === null || selected === before)) selected = top;
+  const arrived = fresh && top !== undefined && top > (before ?? 0);
+  const follow = arrived && entries[0].desktop && selected === before;
+  if (follow) selected = top;
   if (!entries.some((e) => e.id === selected)) selected = entries[0]?.id ?? null;
   try {
+    const list = $("list");
+    const anchor = !follow && [...list.querySelectorAll(".item")].find((row) =>
+      row.getBoundingClientRect().bottom > list.getBoundingClientRect().top);
+    const y = anchor && anchor.getBoundingClientRect().top;
     renderList(arrived ? top : null);
-    renderDetail();
+    const restored = anchor && list.querySelector(`.item[data-id="${anchor.dataset.id}"]`);
+    if (restored) list.scrollTop += restored.getBoundingClientRect().top - y;
+    // Leave selection ranges, pending Delete and detail scroll intact.
+    if (!fresh || open?.id !== selected || open?.text !== current()?.text) renderDetail();
   } catch {
     window.diagnostics.report("history_render_failed");
   }
@@ -72,7 +101,7 @@ function renderList(newId) {
     row.className = "item" + (e.id === selected ? " sel" : "") + (e.id === newId ? " new" : "");
     row.dataset.id = e.id;
     row.innerHTML = `<span class="t"></span><span class="s"></span>`;
-    row.children[0].textContent = hhmm(d);
+    row.children[0].textContent = `${hhmm(d)} · ${e.desktop ? "Desktop" : "Other app"}`;
     row.children[1].textContent = e.text.split("\n")[0];
     row.onclick = () => select(e.id);
     list.append(row);
@@ -92,7 +121,7 @@ function renderDetail() {
   if (e) {
     $("meta").children[0].textContent = `${dayName(new Date(e.time * 1000))} ${hhmm(new Date(e.time * 1000))}`;
     const words = e.text.split(/\s+/).filter(Boolean).length;
-    $("meta").children[1].textContent = `${length(e.duration_ms)} · ${countLabel(words, "word")}`;
+    $("meta").children[1].textContent = `${e.desktop ? "Desktop" : "Other app"} · ${length(e.duration_ms)} · ${countLabel(words, "word")}`;
   }
   $("full").textContent = e ? e.text : "";
 }
@@ -145,14 +174,21 @@ async function del() {
   const next = entries[i + 1] ?? entries[i - 1];
   document.querySelector(`.item[data-id="${e.id}"]`)?.classList.add("gone");
   await new Promise((r) => setTimeout(r, 150));
-  selected = next?.id ?? null;
-  await invoke("history_delete", { id: e.id }).catch(() => loadHistory(false)); // history-changed reloads the list
+  if (selected === e.id) selected = next?.id ?? null;
+  try {
+    await invoke("history_delete", { id: e.id });
+    report("delete", null);
+  } catch {
+    selected = e.id;
+    report("delete", "Could not confirm deletion. Check History before trying again.");
+  }
+  await loadHistory(false);
 }
 $("delete").onclick = del;
 
 $("retry").onclick = () => invoke("retry");
 // the status bar uses the tray's status wording
-const STATUS = { Starting: "Loading model…", Idle: "Ready", Recording: "Recording", Transcribing: "Transcribing…", ServerDown: "Server down" };
+const STATUS = { Idle: "Ready", Recording: "Recording", Transcribing: "Transcribing…" };
 function showPhase(p) {
   $("retry").disabled = p !== "Idle";
   $("status").textContent = STATUS[p];
@@ -160,7 +196,10 @@ function showPhase(p) {
 }
 Promise.all([
   listen("phase", (e) => showPhase(e.payload)),
-  listen("history-changed", () => loadHistory(true)),
+  listen("history-changed", () => {
+    loadHistory(true);
+    loadSettings();
+  }),
   invoke("get_phase").then(showPhase),
 ]).then(() => window.diagnostics.report("ready"));
 
@@ -268,6 +307,7 @@ async function saveVocabulary() {
   const content = $("vocabulary").value;
   try {
     await invoke("vocabulary_set", { content });
+    if ($("vocabulary").value !== content) return;
     dirty = false;
     $("vocab-next").hidden = true;
     const s = $("saved");
@@ -298,12 +338,38 @@ $("login").onchange = async (e) => {
   }
 };
 
-invoke("settings_get").then((s) => {
+$("sharing").onchange = async (e) => {
+  const toggle = e.target;
+  const error = $("sharing-error");
+  toggle.disabled = true;
+  error.hidden = true;
+  try {
+    await invoke("sharing_set", { on: toggle.checked });
+  } catch (reason) {
+    toggle.checked = !toggle.checked;
+    error.textContent = String(reason);
+    error.hidden = false;
+  } finally {
+    toggle.disabled = false;
+  }
+};
+
+async function loadSettings() {
+  const s = await invoke("settings_get").catch(() => null);
+  if (!s || capturing) return;
   hotkey = s.hotkey;
   showHotkey(s.hotkey_error ?? undefined);
-  $("vocabulary").value = s.vocabulary;
-  $("terms").textContent = countLabel(terms(s.vocabulary), "term");
   $("login").checked = s.start_at_login;
-});
+  $("sharing").checked = s.sharing;
+  $("sharing").disabled = false;
+  const vocabulary = await invoke("vocabulary_get").catch(() => null);
+  $("vocabulary").disabled = vocabulary === null && !dirty;
+  report("vocabulary", vocabulary === null ? "Vocabulary unavailable. Check the speech service and retry." : null);
+  if (vocabulary !== null && !dirty && $("vocabulary").value !== vocabulary) {
+    $("vocabulary").value = vocabulary;
+  }
+  $("terms").textContent = countLabel(terms($("vocabulary").value), "term");
+}
+loadSettings();
 loadHistory(false);
 $("list").focus();

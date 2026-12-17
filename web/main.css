@@ -172,3 +172,6 @@ textarea:focus { outline: none; border-color: var(--accent-strong); box-shadow: 
 #feedback { overflow-wrap: anywhere; }
 #feedback.problem { color: var(--red); }
 #practice label { justify-content: center; }
+
+#service-error { margin: 0 16px 8px; padding: 8px 12px; color: var(--red); }
+#service-error button { margin-left: 12px; }

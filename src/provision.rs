@@ -101,7 +101,11 @@ fn matches_hash(path: &Path, hash: &str) -> Result<bool> {
 }
 
 fn check_runtime(paths: &Paths, verify: bool) -> Result<()> {
-    for name in [ONNX, SILERO, "inference/models.ini", "inference/serve.sh"] {
+    use std::os::unix::fs::PermissionsExt;
+    let daemon = std::env::current_exe()?.with_file_name("voicetyped");
+    ensure!(daemon.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0),
+        "Missing speech service. Reinstall Voice Type or run ./setup in the source checkout.");
+    for name in [ONNX, SILERO, "inference/serve.sh"] {
         ensure!(paths.resources.join(name).is_file(), "Missing {name}. Reinstall Voice Type or run ./setup in the source checkout.");
     }
     if verify && (paths.portable.is_none() || paths.resources.join("runtime.sha256").exists()) {
@@ -111,7 +115,7 @@ fn check_runtime(paths: &Paths, verify: bool) -> Result<()> {
     Ok(())
 }
 
-fn select_backend(paths: &Paths, requested: Backend) -> Result<Backend> {
+pub(crate) fn select_backend(paths: &Paths, requested: Backend) -> Result<Backend> {
     let probe = |backend: Backend| {
         let server = paths.resources.join("inference/vendor").join(backend.name()).join("llama-server");
         Command::new(server).arg("--list-devices").env("XDG_CACHE_HOME", &paths.cache).env("MESA_SHADER_CACHE_DISABLE", "true").output()
@@ -132,6 +136,14 @@ fn select_backend(paths: &Paths, requested: Backend) -> Result<Backend> {
     let cpu = probe(Backend::Cpu).context("CPU engine unavailable. Reinstall Voice Type or run ./setup.")?;
     ensure!(cpu.status.success(), "CPU engine failed: {}", String::from_utf8_lossy(&cpu.stderr));
     Ok(Backend::Cpu)
+}
+
+/// Discovery must not start a GPU probe, hash gigabytes or provision anything.
+pub fn configured(paths: &Paths) -> bool {
+    let Ok(options) = Options::load(paths) else { return false };
+    let models = options.models(paths).join("asr").join(REPO);
+    check_runtime(paths, false).is_ok() && FILES.iter().all(|model|
+        models.join(model.name).metadata().is_ok_and(|m| m.is_file() && m.len() == model.bytes))
 }
 
 pub fn inspect(paths: &Paths, options: &Options, verify: bool) -> Result<Report> {
@@ -255,7 +267,24 @@ fn download(
     Ok(())
 }
 
-pub fn prepare(
+pub fn setup(
+    paths: &Paths,
+    options: &Options,
+    allow_download: bool,
+    cancel: &CancellationToken,
+    progress: impl Fn(Progress),
+) -> Result<Report> {
+    use crate::service::profile;
+    let report = {
+        let _operation = profile::operation_lock(paths)?;
+        let _engine = profile::drain(paths)?;
+        prepare(paths, options, allow_download, cancel, progress)?
+    };
+    profile::after_setup(paths)?;
+    Ok(report)
+}
+
+fn prepare(
     paths: &Paths,
     options: &Options,
     allow_download: bool,

@@ -21,9 +21,17 @@ If you have a source checkout, [build from source](#build-from-source). For auto
 
 The package contains llama.cpp for CPU and Vulkan, ONNX Runtime and Silero VAD. Automatic mode probes the bundled Vulkan engine and falls back to CPU if GPU startup fails. Under **Advanced options** you can choose a backend or a model folder. A model folder contains `asr/ggml-org/Qwen3-ASR-1.7B-GGUF/` with both GGUF files. Select an existing collection to reuse it in place.
 
+## Local apps
+
+Every installation includes the desktop and its speech service. Run only the usual Voice Type launcher. The first audio loads the model. Five idle minutes release it. Quitting the tray leaves other clients' dictations running.
+
+Standard setup enables **Settings → Local apps** when a systemd user manager is available and the registration is free. Portable and source installations start private. Without a user manager the desktop can use the same service privately. See [local access and privacy](service.md) before enabling sharing on a shared account.
+
+Use `voicetype sharing` to check registration, `voicetype sharing on` to enable it and `voicetype sharing off` to withdraw it. Only one installation can register at a time. From the desired installation, use `voicetype sharing switch` to replace the registration explicitly. Substitute `./run.sh` for portable and source builds.
+
 ## Portable
 
-Extract `voicetype-linux-amd64.tar.gz` or `voicetype-linux-arm64.tar.gz` into a dedicated folder and run `./run.sh`. The archive contains the application under `app/`. The launcher keeps runtime data beside it. Update an extracted copy by replacing `app/` and `run.sh` while Voice Type is closed. Keep `state/` and `inference/`.
+Extract `voicetype-linux-amd64.tar.gz` or `voicetype-linux-arm64.tar.gz` into a dedicated folder and run `./run.sh`. The archive contains the application under `app/`. The launcher keeps runtime data beside it. Follow the [update procedure](#updates) before replacing `app/` and `run.sh`. Keep `state/` and `inference/`.
 
 ## Terminal installation
 
@@ -38,6 +46,12 @@ With local build artifacts, choose **one** command from the source directory. Th
 For a published release, use its `install.sh` with `--version vX.Y.Z` in place of `--from target/dist`. Omitting both selects the latest published release. Private releases need authenticated GitHub CLI access. For public releases the installer can use curl. It checks the archive against the release checksum and uses GitHub CLI attestation verification for immutable releases downloaded through authenticated gh. A checksum distributed with a mutable release detects corruption and depends on trust in that release.
 
 The installer needs Bash, curl, coreutils, tar, gzip and flock, plus the same shared libraries as the desktop package. It runs as the current user. The default destination is `~/.local/lib/voicetype`, with a link in `~/.local/bin` and an application menu entry. Portable mode leaves launcher integration to you. Rerun the same installer against the same location to update. Quit Voice Type first.
+
+## Updates
+
+Finish current dictations and quit Voice Type from the tray. The user installer and source setup check for a running desktop and drain the existing service before replacement. If an update is deferred, finish the active work and retry.
+
+For manual archive replacement or a Debian package upgrade, first check `voicetype sharing`. If registered, run `voicetype sharing off`. Run `voicetype --drain` to stop any private instance. These steps apply to versions with Local apps support. Update the package, run `voicetype doctor` and restore registration with `voicetype sharing on` if previously enabled. With multiple login accounts, each user manages their own registration.
 
 ## Unattended operation
 
@@ -63,9 +77,10 @@ JSON goes to stdout. Exit zero means the command succeeded. A dry run may succee
 | Setup wants to download files you already have | In **Advanced options**, select the directory **containing** `asr/`. For a portable copy this is usually `inference/models/`. |
 | Download stopped | Choose **Resume**. For a terminal install, rerun `voicetype setup`. Use `voicetype repair` if verification reports a damaged speech file. |
 | The app opens but the shortcut does nothing | Check for **Ready** in the tray. In **Settings**, try a different shortcut if the current one is taken. |
-| Speech recognition stops | Choose **Restart server** in the tray. If GPU startup keeps failing, quit the app, run `voicetype setup --backend cpu` and relaunch. |
+| Speech recognition stops | Finish active dictations and choose **Restart model** in the tray. If GPU startup keeps failing, quit the app, run `voicetype setup --backend cpu` and relaunch. |
+| Local apps unavailable | Run `voicetype doctor`. In your user session, check `systemctl --user status voicetype.socket`. To restore a missing listener, run `voicetype sharing on`. |
 | Voice Type uses the wrong microphone or hears nothing | Choose the default input in your system sound settings. Check the input meter and mute switch, then try another dictation. |
-| Text did not appear at the cursor | Open **History**, select the dictation and choose **Copy**. If transcription failed, try **Retry last** in the tray. |
+| Text did not appear at the cursor | Open **History**, select the dictation and choose **Copy**. If transcription failed, try **Retry desktop** in the tray. |
 
 For a portable copy or source checkout, replace `voicetype` with `./run.sh` in the commands above.
 
@@ -90,7 +105,7 @@ grep -hE 'run=1797000000000-12345 .*session=3([^0-9]|$)' state/logs/desktop/voic
 
 Check `outcome`, `history_saved` and any failure stage. A successful paste means Voice Type sent the shortcut. The destination app does not confirm that it accepted the text.
 
-For individual transcription request timings and window events, quit from the tray and launch with `VOICETYPE_LOG=debug ./run.sh` or `VOICETYPE_LOG=debug voicetype`. Launch normally again to return to the default level. If Voice Type cannot open its log directory, diagnostics go to the terminal.
+For desktop debug events, quit from the tray and launch with `VOICETYPE_LOG=debug ./run.sh` or `VOICETYPE_LOG=debug voicetype`. Launch normally again to return to the default level. If Voice Type cannot open its log directory, diagnostics go to the terminal.
 
 Logs include activity times and durations. Review excerpts before sharing. Older `logs/voicetype.log` and `logs/server.log` files may contain app names or personal paths and remain untouched. For raw engine diagnostics, see [running the server directly](../inference/README.md#run-the-server-directly).
 
@@ -108,7 +123,7 @@ The standard layout honors absolute XDG base directory overrides.
 
 ## Uninstall
 
-Turn off **Start at login** in **Settings**, then quit Voice Type from the tray.
+Turn off **Start at login** in **Settings**, then quit Voice Type from the tray. For a registered installation run `voicetype sharing off` before removing the files. Run `voicetype --drain` to stop a private service. Substitute `./run.sh` for a portable archive. For a source checkout, `./setup --uninstall` handles both steps.
 
 - **Debian package** — Remove `voicetype` in your package manager.
 - **Terminal installation** — Remove `~/.local/bin/voicetype`, `~/.local/share/applications/voicetype.desktop` and `~/.local/lib/voicetype/`. If you set `XDG_DATA_HOME`, the menu entry is under `$XDG_DATA_HOME/applications/`.

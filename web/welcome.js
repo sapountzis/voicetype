@@ -42,11 +42,9 @@ async function practice() {
   $("autostart").checked = settings.start_at_login;
   const phase = (name) => {
     const message = {
-      Starting: "Loading speech recognition…",
       Idle: "Ready to listen",
       Recording: "Listening…",
       Transcribing: "Writing your words…",
-      ServerDown: "Speech recognition stopped. Open the tray menu to restart it.",
     };
     feedback.textContent = settings.hotkey_error || message[name];
   };

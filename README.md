@@ -54,7 +54,9 @@ Extract the [x86-64](https://github.com/sapountzis/voicetype/releases/latest/dow
 
 Press <kbd>Ctrl</kbd> + <kbd>Space</kbd> in a text field and speak after the tone. Press the shortcut again to paste the transcript, or <kbd>Esc</kbd> to cancel.
 
-Choose **Open voicetype** in the system tray to see **History** and copy a previous transcript. **Retry last** transcribes the last recording again and copies the result to the clipboard.
+Choose **Open voicetype** in the system tray to see **History** and copy a previous transcript. **Retry desktop** transcribes your last microphone recording again and copies the result to the clipboard.
+
+Voice Type includes a local speech service in the same installation. Other apps on your account can [transcribe audio offline](docs/service.md) when **Settings → Local apps** is enabled. Saved transcripts appear as **Other app** in History. They leave the clipboard, paste target and desktop recording alone.
 
 ## Features
 

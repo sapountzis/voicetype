@@ -1,13 +1,22 @@
+#[cfg(feature = "desktop")]
 pub mod app;
 pub mod asr;
+#[cfg(feature = "desktop")]
 pub mod audio;
+#[cfg(feature = "desktop")]
 pub mod autostart;
 pub mod config;
+#[cfg(feature = "desktop")]
+pub mod desktop;
+#[cfg(feature = "desktop")]
 mod diagnostics;
 pub mod dictation;
 pub mod history;
+#[cfg(feature = "desktop")]
 pub mod output;
+pub mod provision;
 pub mod server;
+pub mod service;
+#[cfg(feature = "desktop")]
 pub mod ui;
 pub mod vocabulary;
-pub mod provision;

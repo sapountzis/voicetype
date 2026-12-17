@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, Wry};
@@ -9,13 +9,15 @@ use super::hotkeys::{self, GlobalKeys};
 use super::indicator;
 use crate::autostart::Autostart;
 use crate::config::{Paths, Settings};
+use crate::desktop::Desktop;
 use crate::dictation::ports::{CancelSource, Command, Phase, RetrySource};
-use crate::history::{Entry, History};
+use crate::history::Entry;
+use crate::service::{management as api, profile};
 
 pub struct AppState {
     pub commands: mpsc::UnboundedSender<Command>,
     pub phase: watch::Receiver<Phase>,
-    pub history: Arc<Mutex<History>>,
+    pub speech: Desktop,
     pub paths: Paths,
     pub autostart: Autostart,
     pub settings: Mutex<Settings>,
@@ -38,19 +40,34 @@ pub fn get_phase(state: State<AppState>) -> Phase {
 }
 
 #[tauri::command]
-pub fn history_list(state: State<AppState>) -> Res<Vec<Entry>> {
-    state.history.lock().unwrap().list().map_err(|e| {
-        error!(event = "history.list_failed", reason = %crate::diagnostics::reason(&e));
-        e.to_string()
-    })
+pub async fn history_list(state: State<'_, AppState>) -> Res<Vec<Entry>> {
+    let mut client = state.speech.admin().await.map_err(unavailable)?;
+    let mut entries = Vec::new();
+    let mut before = 0;
+    loop {
+        let page = client.list(api::Page { before }).await.map_err(unavailable)?.into_inner();
+        let Some(last) = page.entries.last() else {
+            return Ok(entries);
+        };
+        before = last.id;
+        entries.extend(page.entries.into_iter().map(|e| Entry {
+            id: e.id,
+            text: e.text,
+            time: e.time,
+            duration_ms: e.duration_ms,
+            desktop: e.desktop,
+        }));
+    }
+}
+
+fn unavailable(_: impl std::fmt::Display) -> String {
+    "Speech service unavailable. Reopen Voice Type or run voicetype doctor.".into()
 }
 
 #[tauri::command]
-pub fn history_delete(state: State<AppState>, id: i64) -> Res<()> {
-    state.history.lock().unwrap().delete(id).map_err(|e| {
-        error!(event = "history.delete_failed", reason = %crate::diagnostics::reason(&e));
-        e.to_string()
-    })
+pub async fn history_delete(state: State<'_, AppState>, id: i64) -> Res<()> {
+    state.speech.admin().await.map_err(unavailable)?.delete(api::EntryId { id }).await.map_err(unavailable)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -71,7 +88,9 @@ pub fn hide_pill(app: AppHandle<Wry>) {
 
 #[tauri::command]
 pub fn hide_main(app: AppHandle<Wry>) {
-    if let Some(w) = app.get_webview_window("main") && w.hide().is_err() {
+    if let Some(w) = app.get_webview_window("main")
+        && w.hide().is_err()
+    {
         warn!(event = "ui.hide_failed", window = "main");
     }
 }
@@ -81,20 +100,20 @@ pub struct SettingsView {
     hotkey: String,
     hotkey_error: Option<String>,
     start_at_login: bool,
-    vocabulary: String,
+    sharing: bool,
 }
 
 #[tauri::command]
-pub fn settings_get(state: State<AppState>) -> SettingsView {
-    SettingsView {
+pub fn settings_get(state: State<'_, AppState>) -> Res<SettingsView> {
+    Ok(SettingsView {
         hotkey: state.settings.lock().unwrap().hotkey.clone(),
         hotkey_error: state.hotkey_error.lock().unwrap().clone(),
         start_at_login: state.autostart.is_on().unwrap_or_else(|_| {
             warn!(event = "autostart.read_failed");
             false
         }),
-        vocabulary: crate::vocabulary::read(&state.paths.vocabulary),
-    }
+        sharing: profile::registration_id(&state.paths).map_err(unavailable)?.is_some(),
+    })
 }
 
 #[tauri::command]
@@ -129,6 +148,18 @@ pub fn start_at_login_set(state: State<AppState>, on: bool) -> Res<()> {
 }
 
 #[tauri::command]
-pub fn vocabulary_set(state: State<AppState>, content: String) -> Res<()> {
-    saved("vocabulary", std::fs::write(&state.paths.vocabulary, content).map_err(Into::into))
+pub async fn vocabulary_get(state: State<'_, AppState>) -> Res<String> {
+    Ok(state.speech.admin().await.map_err(unavailable)?.read_vocabulary(api::Empty {}).await.map_err(unavailable)?.into_inner().content)
+}
+
+#[tauri::command]
+pub async fn vocabulary_set(state: State<'_, AppState>, content: String) -> Res<()> {
+    state.speech.admin().await.map_err(unavailable)?.write_vocabulary(api::Vocabulary { content }).await.map_err(unavailable)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sharing_set(state: State<'_, AppState>, on: bool) -> Res<()> {
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn_blocking(move || profile::set(&paths, on, false)).await.map_err(unavailable)?.map_err(|e| e.to_string())
 }

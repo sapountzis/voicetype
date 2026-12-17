@@ -11,14 +11,17 @@ use crate::dictation::ports::{SAMPLE_RATE, TranscribeError, Transcriber};
 
 pub struct Asr {
     client: reqwest::Client,
-    url: String,
 }
 
 impl Asr {
-    /// `server` is host:port.
-    pub fn new(server: &str) -> Self {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(120)).build().expect("http client");
-        Asr { client, url: format!("http://{server}/v1/chat/completions") }
+    pub fn new(socket: &std::path::Path) -> Self {
+        let client = reqwest::Client::builder()
+            .unix_socket(socket)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(120))
+            .build()
+            .expect("http client");
+        Asr { client }
     }
 }
 
@@ -26,9 +29,13 @@ impl Asr {
 impl Transcriber for Asr {
     async fn transcribe(&self, samples: &[f32], vocabulary: &[String]) -> Result<String, TranscribeError> {
         let failed = |e: anyhow::Error| TranscribeError::Failed(e);
-        let response = self.client.post(&self.url).json(&body(samples, vocabulary)).send().await.map_err(|e| {
-            if e.is_connect() || e.is_request() { TranscribeError::ServerUnreachable } else { failed(e.into()) }
-        })?;
+        let response = self
+            .client
+            .post("http://localhost/v1/chat/completions")
+            .json(&body(samples, vocabulary))
+            .send()
+            .await
+            .map_err(|e| if e.is_connect() || e.is_request() { TranscribeError::ServerUnreachable } else { failed(e.into()) })?;
         let status = response.status();
         if !status.is_success() {
             return Err(TranscribeError::Http(status.as_u16()));

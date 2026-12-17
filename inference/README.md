@@ -1,39 +1,25 @@
-# inference
+# Inference
 
-Voice Type runs Qwen3-ASR 1.7B Q8_0 and its audio projector through llama.cpp. The desktop app chooses a free loopback port and starts the server automatically. The CLI and first-launch wizard share the pins and download logic in [provision.rs](../src/provision.rs).
+Voice Type runs Qwen3-ASR 1.7B Q8_0 and its projector in one llama.cpp worker on a private Unix socket. The [speech service](../docs/service.md) starts it on the first audio and releases it after five idle minutes. The CLI and first-launch wizard share the pins and download logic in [provision.rs](../src/provision.rs).
 
 ## Run the server directly
 
-From this directory in a source checkout, use the following commands for integration tests.
+Use a provisioned source checkout for engine diagnostics. From this directory, run the worker in a private temporary directory.
 
 ```sh
-../setup
-./serve.sh           # CPU, 127.0.0.1:8090
-./serve.sh vulkan    # alternatively, use the GPU
+work=$(mktemp -d)
+echo "$work/asr.sock"
+./serve.sh cpu "$PWD/models" "$work/cache" "$work/asr.sock"
 ```
 
-`serve.sh` accepts a backend, a model directory and a cache directory, in that order. `PORT` overrides the standalone port. The source defaults are `models/` and `cache/` in this folder. Both backends live under `vendor/`. The release archives and checksums are pinned in [setup](../setup). Recheck speech output after upgrading them.
+Substitute `vulkan` to test the bundled Vulkan executable. Check its startup output to confirm whether it actually offloaded to a GPU. The bundles and their checksums are pinned in [setup](../setup).
 
-Model settings and relative paths are in [models.ini](models.ini).
-
-## Check
+In another terminal at the checkout root, set `ASR_SOCKET` to the printed path. Wait until the health check succeeds before starting the speech tests.
 
 ```sh
-curl -s 127.0.0.1:8090/v1/models   # "asr" should report "loaded"
+export ASR_SOCKET=/path/from/the/first/terminal/asr.sock
+curl --fail --unix-socket "$ASR_SOCKET" http://localhost/health
+./cargo.sh test --locked --test asr -- --ignored
 ```
 
-`asr` loads at startup.
-`/health` can answer before the speech model finishes loading, so wait on `/v1/models`. If a model process crashes,
-the router reloads it on the next request for that model.
-
-## Requests
-
-OpenAI-compatible chat API; set `model` to `asr`.
-
-```sh
-# speech: base64 WAV, 16 kHz mono
-curl -s 127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "model": "asr", "temperature": 0,
-  "messages": [{"role": "user", "content": [{"type": "input_audio",
-    "input_audio": {"data": "'"$(base64 -w0 clip.wav)"'", "format": "wav"}}]}]}'
-```
+Stop the worker with Ctrl+C and remove the temporary directory when finished. Keep raw engine logs private.

@@ -4,6 +4,7 @@
 set -euo pipefail
 ROOT=$(dirname "$(readlink -f "$0")")
 export VOICETYPE_ROOT=$ROOT
+export VOICETYPE_USER_CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}
 export XDG_CONFIG_HOME=$ROOT/state/xdg/config
 export XDG_DATA_HOME=$ROOT/state/xdg/data
 export XDG_CACHE_HOME=$ROOT/state/xdg/cache

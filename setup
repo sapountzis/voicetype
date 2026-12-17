@@ -230,6 +230,10 @@ step_link() {
 }
 
 uninstall() {
+  if [ -x target/release/voicetyped ]; then
+    ./run.sh --drain
+    ./run.sh sharing off
+  fi
   setup_step "remove the voicetype command" setup_unlink voicetype
   if [ -f "$HOME/.config/autostart/voicetype.desktop" ]; then
     setup_todo "Start at login is still on: turn it off in voicetype's Settings, or delete ~/.config/autostart/voicetype.desktop"
@@ -257,6 +261,10 @@ main() {
     esac
   done
   cd "$DIR"
+  if [ -x target/release/voicetyped ]; then
+    exec 8<target/release
+    flock -n 8 || { echo "Quit Voice Type from the tray before changing this installation." >&2; exit 1; }
+  fi
   if [ $remove = 1 ]; then uninstall; return; fi
 
   LIBS=$("$(command -v ldconfig || echo /sbin/ldconfig)" -p 2>/dev/null || true)
@@ -268,6 +276,7 @@ main() {
     setup_confirm "Set up Voice Type in $DIR? A new installation downloads about 2.9 GB including 2.52 GB of speech files."
   fi
 
+  if [ -x target/release/voicetyped ]; then ./run.sh --drain; fi
   setup_step "Rust toolchain" step_rust
   setup_step "build headers" step_headers
   setup_step "ONNX Runtime" step_onnxruntime
@@ -275,7 +284,10 @@ main() {
   setup_step "build voicetype" step_build
   setup_step "llama.cpp CPU" step_llama cpu
   setup_step "llama.cpp Vulkan" step_llama vulkan
-  if [ "$build_only" = 1 ]; then return; fi
+  if [ "$build_only" = 1 ]; then
+    if [ -x target/release/voicetyped ]; then ./run.sh --refresh; fi
+    return
+  fi
   setup_step "speech recognition" step_speech
   setup_step "voicetype command" step_link
   setup_finish

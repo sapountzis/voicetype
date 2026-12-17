@@ -25,9 +25,13 @@
       <button id="tab-history" class="on" role="tab">History</button>
       <button id="tab-settings" role="tab">Settings</button>
     </div>
-    <button id="retry" class="btn" disabled>Retry last</button>
+    <button id="retry" class="btn" disabled>Retry desktop</button>
   </header>
 
+  <div id="service-error" role="alert" hidden>
+    <span id="service-message"></span>
+    <button id="reload" class="btn">Retry</button>
+  </div>
   <main id="history" class="body">
     <nav id="list" class="list" tabindex="0"></nav>
     <section id="detail" class="detail">
@@ -56,7 +60,7 @@
     <div class="row">
       <label for="vocabulary">Vocabulary</label>
       <div>
-        <textarea id="vocabulary" spellcheck="false" rows="10"></textarea>
+        <textarea id="vocabulary" spellcheck="false" rows="10" disabled></textarea>
         <p class="hint"><span>One word or name per line.</span> <span id="terms"></span> <span id="saved" class="saved"></span></p>
         <p id="vocab-next" class="hint" hidden>Used from the next dictation.</p>
       </div>
@@ -64,6 +68,14 @@
     <div class="row">
       <label for="login">Start at login</label>
       <div><input id="login" type="checkbox" class="switch"></div>
+    </div>
+    <div class="row">
+      <label for="sharing">Local apps</label>
+      <div>
+        <input id="sharing" type="checkbox" class="switch" aria-describedby="sharing-note" disabled>
+        <p id="sharing-note" class="hint">Let other apps use speech recognition and save finished text in History. Transcription can continue when this window closes.</p>
+        <p id="sharing-error" class="hint error" role="alert" hidden></p>
+      </div>
     </div>
   </main>
 
@@ -77,7 +89,7 @@
     <div class="onboarding">
       <svg class="mark" aria-hidden="true"><use href="#mark"/></svg>
       <h1 id="welcome-title">Welcome to Voice Type</h1>
-      <p id="intro">Speak in any app. Your audio and text stay on this computer.</p>
+      <p id="intro">Speak in any app. Speech is transcribed on this computer.</p>
       <div id="checks" hidden>
         <dl>
           <dt>Microphone</dt><dd id="mic"></dd>

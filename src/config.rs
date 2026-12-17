@@ -2,9 +2,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Matches inference/serve.sh.
-pub const SERVER: &str = "127.0.0.1:8090";
-
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub portable: Option<PathBuf>,

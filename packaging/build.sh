@@ -12,11 +12,11 @@ stage=$(mktemp -d "$PWD/target/pack-XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app=$stage/app
 mkdir -p "$app/inference/vendor" "$app/licenses"
-install -m755 target/release/voicetype "$app/"
+install -m755 target/release/{voicetype,voicetyped} "$app/"
+install -Dm644 -t "$app/api/v1" api/v1/{transcription.proto,fixtures.json}
 install -m644 LICENSE "$app/"
 install -m644 icons/logo.svg "$app/"
 install -m755 inference/serve.sh "$app/inference/"
-install -m644 inference/models.ini "$app/inference/"
 for backend in cpu vulkan; do
   src=inference/vendor/$backend
   dest=$app/inference/vendor/$backend
@@ -39,7 +39,8 @@ cp target/packaging/{silero-LICENSE,onnxruntime-LICENSE,ThirdPartyNotices.txt} w
 chmod -R u+rwX,go+rX "$app"
 (
   cd "$app"
-  find vendor inference -type f -print0 | sort -z | xargs -0 sha256sum >runtime.sha256
+  sha256sum voicetype voicetyped api/v1/{transcription.proto,fixtures.json} >runtime.sha256
+  find vendor inference -type f -print0 | sort -z | xargs -0 sha256sum >>runtime.sha256
 )
 install -m755 run.sh "$stage/"
 tar -C "$stage" -czf "$out/voicetype-linux-$arch.tar.gz" app run.sh

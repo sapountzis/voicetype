@@ -1,0 +1,85 @@
+syntax = "proto3";
+package voicetype.v1;
+
+// Linux, per-user Unix socket. Each Transcribe stream carries exactly one attempt.
+service Transcription {
+  rpc GetCapabilities(Empty) returns (Capabilities);
+  rpc WatchCapabilities(Empty) returns (stream Capabilities);
+  rpc Transcribe(stream Input) returns (stream Event);
+  rpc Resolve(Recording) returns (Outcome);
+  rpc Cancel(Recording) returns (Outcome);
+}
+
+message Empty {}
+enum Format {
+  FORMAT_UNSPECIFIED = 0;
+  PCM_S16LE_MONO_16000 = 1;
+}
+message Capabilities {
+  uint32 major = 1;
+  bytes profile = 2;
+  bool ready = 3;
+  Format format = 4;
+  bool streaming = 5;
+  uint64 recovery_seconds = 6;
+  uint32 max_chunk_bytes = 7;
+  uint32 max_samples = 8;
+}
+message Recording {
+  bytes profile = 1; // as returned by GetCapabilities
+  bytes key = 2; // random, private 32-byte value, stable across attempts
+  int64 started_ms = 3; // original Unix milliseconds, never reset on retry
+}
+message Open {
+  uint32 major = 1;
+  Recording recording = 2;
+  Format format = 3;
+  bool save_history = 4;
+  bool desktop = 5; // source label only, grants no access
+}
+message Audio {
+  uint32 offset = 1; // samples from the start
+  bytes pcm = 2;
+}
+message Input {
+  oneof frame {
+    Open open = 1;
+    Audio audio = 2;
+    uint32 finish = 3; // total samples. Half-close alone abandons the attempt.
+    Empty cancel = 4;
+  }
+}
+message Speech {
+  bool speaking = 1;
+  uint32 samples = 2;
+}
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  STARTING = 1; // accepted, begin upload
+  LOADING = 2;
+  READY = 3;
+  FINISHING = 4; // Finish accepted. Resolve if delivery is interrupted.
+}
+message Event {
+  oneof change {
+    Phase phase = 1;
+    Speech speech = 2;
+    string revision = 3; // replaces the entire previous preview
+    Outcome result = 4;
+  }
+}
+enum State {
+  UNKNOWN = 0;
+  ACTIVE = 1;
+  INCOMPLETE = 2;
+  COMMITTED = 3;
+  NO_SPEECH = 4;
+  CANCELLED = 5;
+  DELETED = 6;
+  EXPIRED = 7;
+  FINALIZING = 8;
+}
+message Outcome {
+  State state = 1;
+  string text = 2;
+}

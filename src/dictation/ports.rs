@@ -15,10 +15,6 @@ pub enum Command {
     Retry(RetrySource),
     /// Tray
     RestartServer,
-    /// server.rs: "asr" loaded
-    ServerReady,
-    /// server.rs: the process ended by itself
-    ServerExited,
     /// A session: all pieces done, or the first failure
     Transcribed { session: u64, result: Result<Dictation, Failure> },
 }
@@ -45,8 +41,6 @@ impl Command {
             Self::Retry(RetrySource::Tray) => ("Retry", "tray"),
             Self::Retry(RetrySource::History) => ("Retry", "history"),
             Self::RestartServer => ("RestartServer", "tray"),
-            Self::ServerReady => ("ServerReady", "server"),
-            Self::ServerExited => ("ServerExited", "server"),
             Self::Transcribed { .. } => ("Transcribed", "session"),
         }
     }
@@ -70,11 +64,9 @@ pub enum Failure {
 /// Published on `watch<Phase>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Phase {
-    Starting,
     Idle,
     Recording,
     Transcribing,
-    ServerDown,
 }
 
 /// Sent on `mpsc<Notice>`, shown by the pill.
@@ -85,12 +77,6 @@ pub enum Notice {
     Info(String),
     Warn(String),
     Error(String),
-}
-
-/// Sent on `mpsc<ServerRequest>`, read by server.rs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServerRequest {
-    Restart,
 }
 
 /// Published by a session on `watch<Voice>`, display only.
@@ -105,9 +91,22 @@ pub type Frame = [f32; FRAME_LEN];
 pub const FRAME_LEN: usize = 512;
 pub const SAMPLE_RATE: u32 = 16_000;
 
+pub type Frames = mpsc::UnboundedReceiver<anyhow::Result<Frame>>;
+
+#[async_trait]
+pub trait SpeechService: Send + Sync {
+    async fn dictate(
+        &self,
+        frames: Frames,
+        voice: tokio::sync::watch::Sender<Voice>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Dictation, Failure>;
+    async fn restart(&self) -> anyhow::Result<()>;
+}
+
 pub struct Recording {
     /// An `Err` item: the source failed. A close: it ended normally.
-    pub frames: mpsc::UnboundedReceiver<anyhow::Result<Frame>>,
+    pub frames: Frames,
     /// Dropping it ends the source, and returns once last.wav is complete.
     pub guard: Box<dyn Send>,
 }

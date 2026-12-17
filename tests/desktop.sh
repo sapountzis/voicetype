@@ -1,15 +1,34 @@
 #!/usr/bin/env bash
-# End to end on a private X display (:77) and D-Bus session; jfk.wav is the microphone through a private ALSA config,
+# End to end on a private X display (Xvfb) and D-Bus session; jfk.wav is the microphone through a private ALSA config,
 # the speaker a recorded null sink on a private PipeWire. Nothing reaches your desktop, clipboard or audio.
-# Screenshots go to state/tmp/desktop/. settings.toml, last.wav and History are restored afterwards.
-# Usage: tests/desktop.sh   (needs Xvfb, metacity, xdotool, xwininfo, xed, gnome-terminal, sox, import,
-#                            pipewire, wireplumber, pw-record, dbus-run-session, python3;
+# Only the executable, runtime and model files are shared with the checkout.
+# Usage: tests/desktop.sh [--welcome]   (needs Xvfb, metacity, xdotool, xwininfo, xed, gnome-terminal, sox, import,
+#                            pipewire, wireplumber, pw-record, dbus-run-session, python3-xlib, xclip;
 #                            uses target/release/voicetype and inference/)
 set -uo pipefail
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-D=$ROOT/state/tmp/desktop
+SOURCE=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${DESKTOP_TEST_INNER:-}" ]; then
-  rm -rf "$D"; mkdir -p "$D"
+  export ROOT=$(mktemp -d "$SOURCE/target/desktop-XXXXXXXX")
+  export D=$ROOT/fixture
+  export HOME=$ROOT/home
+  export WELCOME=${1:-}
+  export XDG_RUNTIME_DIR=$(mktemp -d /tmp/vt-desktop-XXXXXXXX)
+  trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+  mkdir -p "$D" "$HOME" "$ROOT/target" "$ROOT/inference" "$ROOT/state"
+  # A previous login had Local apps enabled, but the manager is offline.
+  mkdir -p "$D/xdg/config/voicetype"
+  cat >"$D/xdg/config/voicetype/local-apps.toml" <<EOF
+executable = "$SOURCE/target/release/voicetyped"
+portable = "$ROOT"
+data = "$ROOT/state"
+id = "1270e8a4-60eb-4fac-ae6e-cd11220c5fb1"
+EOF
+  cp "$SOURCE/run.sh" "$ROOT/"
+  ln -s "$SOURCE/target/release" "$ROOT/target/release"
+  ln -s "$SOURCE"/{vendor,tests} "$ROOT/"
+  ln -s "$SOURCE"/inference/{vendor,serve.sh} "$ROOT/inference/"
+  if [ "$WELCOME" != --welcome ]; then ln -s "$SOURCE/inference/models" "$ROOT/inference/"; fi
+  echo "Disposable desktop profile: $ROOT"
   sox "$ROOT/tests/fixtures/jfk.wav" -t raw -e floating-point -b 32 "$D/mic.raw" pad 1 60
   cat >"$D/asound.conf" <<EOF
 pcm.!default { type asym; capture.pcm "mic"; playback.pcm "speaker" }
@@ -33,23 +52,26 @@ CONF
   printf 'alsa_monitor.enabled = false\nv4l2_monitor.enabled = false\nlibcamera_monitor.enabled = false\n' \
     >"$D/xdg/config/wireplumber/main.lua.d/51-no-devices.lua"
   echo 'bluez_monitor.enabled = false' >"$D/xdg/config/wireplumber/bluetooth.lua.d/51-no-devices.lua"
-  for f in settings.toml last.wav; do [ -f "$ROOT/state/$f" ] && cp "$ROOT/state/$f" "$D/$f.saved"; done
-  last=$(python3 -I -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('select coalesce(max(id),0) from dictation').fetchone()[0])" "$ROOT/state/history.db" 2>/dev/null || echo 0)
-  DESKTOP_TEST_INNER=1 timeout 240 dbus-run-session -- "$0" 2>"$D/session.log"; status=$?
-  for f in settings.toml last.wav; do rm -f "$ROOT/state/$f"; [ -f "$D/$f.saved" ] && mv "$D/$f.saved" "$ROOT/state/$f"; done
-  python3 -I -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('delete from dictation where id > ?', (int(sys.argv[2]),)); c.commit()" "$ROOT/state/history.db" "$last"
-  exit $status
+  DESKTOP_TEST_INNER=1 timeout 240 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" "$0" 2>"$D/session.log"
+  exit $?
 fi
 
-export DISPLAY=:77 XDG_CONFIG_HOME=$D/xdg/config XDG_DATA_HOME=$D/xdg/data XDG_CACHE_HOME=$D/xdg/cache XDG_STATE_HOME=$D/xdg/state
-export GSETTINGS_BACKEND=memory   # no terminal bell, no writes to your dconf
+export XDG_CONFIG_HOME=$D/xdg/config XDG_DATA_HOME=$D/xdg/data XDG_CACHE_HOME=$D/xdg/cache XDG_STATE_HOME=$D/xdg/state
+export XDG_SESSION_TYPE=x11 GSETTINGS_BACKEND=memory
 export PIPEWIRE_RUNTIME_DIR=$D/pipewire PULSE_SERVER=unix:$D/pulse/native   # the private audio server only
 mkdir -p "$PIPEWIRE_RUNTIME_DIR"
 LOG=$ROOT/state/logs/desktop
 failed=0
 shot() { import -window root "$D/$1.png"; }
 check() { if new | grep -qE "$2"; then echo "ok    $1"; else echo "FAIL  $1"; failed=1; fi; }
-wait_for() { for _ in $(seq 1 "${2:-60}"); do new | grep -qE "$1" && return; sleep 0.5; done; }
+wait_for() {
+  for _ in $(seq 1 "${2:-60}"); do
+    new | grep -qE "$1" && return 0
+    sleep 0.5
+  done
+  echo "Timed out waiting for $1" >&2
+  return 1
+}
 count() { new | grep -cE "$1"; }
 new() { grep -hE " run=[0-9]+-$APP_PID " "$LOG"/voicetype.*.log 2>/dev/null; }
 esc_free() { python3 -I -c '   # whether another app can grab Esc, which fails while someone holds it
@@ -59,7 +81,7 @@ code = d.keysym_to_keycode(XK.string_to_keysym("Escape"))
 root.grab_key(code, 0, False, X.GrabModeAsync, X.GrabModeAsync, onerror=lambda *a: caught.append(1)); d.sync()
 raise SystemExit(1 if caught else 0)'; }
 
-Xvfb :77 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XVFB=$!
+trap 'pkill -P $$ || true' EXIT
 pipewire >"$D/pipewire.log" 2>&1 &
 sleep 1
 wireplumber >"$D/wireplumber.log" 2>&1 &
@@ -71,16 +93,48 @@ touch "$D/target.txt"
 xed "$D/target.txt" >/dev/null 2>&1 &
 sleep 3
 rm -f "$ROOT/state/settings.toml"   # the default hotkey
-ALSA_CONFIG_PATH=$D/asound.conf "$ROOT/run.sh" >/dev/null 2>&1 & APP_PID=$!
-wait_for 'after=Idle' 170
-check "server ready" 'command="ServerReady" after=Idle'
+"$ROOT/run.sh" sharing --json | grep -q '"registered":true' || exit 1
+ALSA_CONFIG_PATH=$D/asound.conf "$ROOT/run.sh" >"$D/app.log" 2>&1 & APP_PID=$!
+if [ "$WELCOME" = --welcome ]; then
+  wait_for 'event="setup.checked"' || exit 1
+  timeout 10 xdotool search --onlyvisible --sync --name '^voicetype$' windowactivate --sync || exit 1
+  ln -s "$SOURCE/inference/models" "$ROOT/inference/"
+  sleep 1
+  shot welcome
+  xdotool key Tab Tab Return
+  wait_for 'event="desktop.initialized"' || exit 1
+  sleep 1
+  xdotool key ctrl+space; sleep 2; xdotool key ctrl+space
+  wait_for 'event="paste.completed"' 120 || exit 1
+  printf sentinel | xclip -selection clipboard
+  xdotool key ctrl+a ctrl+c
+  sleep .5
+  shot practice
+  xclip -selection clipboard -o | grep -qi 'fellow Americans' || exit 1
+  xdotool key Tab space Tab Return
+  wait_for 'event="settings.saved" setting="autostart"' || exit 1
+  grep -Fq "$ROOT/run.sh" "$HOME/.config/autostart/voicetype.desktop" || exit 1
+  wait_for 'event="ui.ready" window="main"' || exit 1
+  echo "ok    first run, practice paste and start at login"
+  service_pid=$(pgrep -P "$APP_PID" -x voicetyped)
+  kill -TERM "$APP_PID" "$service_pid"
+  exit 0
+fi
+wait_for 'event="desktop.initialized"' || { cat "$D/app.log"; exit 1; }
+check "desktop ready before model load" 'event="desktop.initialized"'
+wait_for 'event="ui.ready" window="main"' || exit 1
+if flock -n "$ROOT/target/release" true; then echo "FAIL  running desktop permits upgrade"; exit 1; fi
+echo "ok    running desktop prevents upgrade"
+if pgrep -P "$(pgrep -P "$APP_PID" -x voicetyped || echo 0)" -x llama-server; then
+  echo "FAIL  loaded a model without audio"; failed=1
+fi
 
-xdotool search --onlyvisible --sync --class xed windowactivate --sync; sleep 0.5
+timeout 10 xdotool search --onlyvisible --sync --class xed windowactivate --sync; sleep 0.5
 xdotool key ctrl+space; sleep 2; shot 1-recording
 size=$(xwininfo -name "voicetype indicator" | awk '/Width:/{w=$2} /Height:/{h=$2} END{print w "x" h}')
 if [ "$size" = 400x64 ]; then echo "ok    pill window is 400x64"; else echo "FAIL  pill window is $size"; failed=1; fi
 xdotool keydown ctrl+space; sleep 0.3; xdotool keyup ctrl+space
-wait_for 'event="paste.completed"'
+wait_for 'event="paste.completed"' || exit 1
 check "indicator reporting" 'event="ui.ready" window="indicator"'
 check "main reporting" 'event="ui.ready" window="main"'
 check "transcription correlated" 'session=1}.*event="transcription.completed"'
@@ -105,7 +159,7 @@ sleep 2
 gnome-terminal --app-id local.voicetype.test -- tee "$D/terminal.txt" >/dev/null 2>&1 &
 timeout 10 xdotool search --onlyvisible --sync --class gnome-terminal windowactivate --sync; sleep 0.5
 xdotool key ctrl+space; sleep 2; xdotool key ctrl+space
-wait_for 'event="paste.completed" shortcut=CtrlShiftV'
+wait_for 'event="paste.completed" shortcut=CtrlShiftV' || exit 1
 sleep 1; shot 3-terminal
 check "terminal paste with Ctrl+Shift+V" 'session=3}.*event="paste.completed" shortcut=CtrlShiftV '
 xdotool key Return; sleep 0.5
@@ -118,7 +172,37 @@ if [ "$(count 'event="app.reactivated"')" -eq 1 ] && [ "$(pgrep -P $$ -cx voicet
 
 # Settings: capture the current hotkey, then Ctrl+Alt+K, then use it
 W=$(xdotool search --name '^voicetype$' | tail -1)
-MID=$(( $(xdotool getwindowgeometry --shell "$W" | sed -n 's/^WIDTH=//p') / 2 ))   # tabs and settings are centred
+MID=$(( $(xdotool getwindowgeometry --shell "$W" | awk -F= '/^WIDTH=/{print $2}') / 2 ))
+if [ -x "$SOURCE/target/grpc-env/bin/python" ]; then
+  # An external completion cannot steal the selected transcript, clipboard
+  # or Retry. Distinguish it by using only the second half of the fixture.
+  printf sentinel | xclip -selection clipboard
+  before=$(sha256sum "$ROOT/state/last.wav")
+  "$SOURCE/target/grpc-env/bin/python" -B "$SOURCE/tests/other_app.py" || failed=1
+  if [ "$(xclip -selection clipboard -o)" = sentinel ] && [ "$(sha256sum "$ROOT/state/last.wav")" = "$before" ]; then
+    echo "ok    another app leaves clipboard and Retry alone"
+  else echo "FAIL  external side effect"; failed=1; fi
+  xdotool windowactivate --sync "$W" key ctrl+c
+  for _ in {1..50}; do
+    if xclip -selection clipboard -o | grep -qi 'fellow Americans'; then break; fi
+    sleep .1
+  done
+  if xclip -selection clipboard -o | grep -qi 'fellow Americans'; then
+    echo "ok    desktop selection survives external arrival"
+  else echo "FAIL  selection changed"; failed=1; fi
+  shot 4-other-app
+fi
+
+# Terminate only the test service. Retry must reconnect and copy without paste.
+service_pid=$(pgrep -P "$APP_PID" -x voicetyped)
+kill -TERM "$service_pid" || exit 1
+for _ in {1..80}; do kill -0 "$service_pid" 2>/dev/null || break; sleep .1; done
+printf sentinel | xclip -selection clipboard
+xdotool mousemove --window "$W" $((2 * MID - 72)) 32 click 1
+wait_for 'outcome="copied"' 120 || exit 1
+if xclip -selection clipboard -o | grep -qi 'fellow Americans' && [ "$(count 'event="paste.completed"')" -eq 2 ]; then
+  echo "ok    Retry desktop reconnects and copies without paste"
+else echo "FAIL  Retry desktop"; failed=1; fi
 xdotool windowactivate --sync "$W" mousemove --window "$W" $((MID + 47)) 32 click 1; sleep 0.5   # Settings tab
 toggles=$(count 'command="Toggle"')
 xdotool mousemove --window "$W" "$MID" 130 click 1; sleep 0.5                                    # hotkey field
@@ -126,7 +210,12 @@ xdotool key ctrl+space; sleep 1
 if grep -q 'hotkey = "Ctrl+Space"' "$ROOT/state/settings.toml" && [ "$(count 'command="Toggle"')" -eq "$toggles" ]; then
   echo "ok    current hotkey captured in Settings"; else echo "FAIL  current hotkey captured in Settings"; failed=1; fi
 xdotool mousemove --window "$W" "$MID" 130 click 1; sleep 0.5
-xdotool key ctrl+alt+k; sleep 1; shot 5-settings
+xdotool key ctrl+alt+k; sleep 1
+for _ in {1..50}; do
+  xdotool search --onlyvisible --name '^voicetype indicator$' >/dev/null || break
+  sleep .1
+done
+shot 5-settings
 if grep -q 'hotkey = "Ctrl+Alt+K"' "$ROOT/state/settings.toml"; then echo "ok    hotkey saved"; else echo "FAIL  hotkey saved"; failed=1; fi
 xdotool key Escape; sleep 0.5                        # hides the main window
 toggles=$(count 'command="Toggle"')
@@ -135,11 +224,14 @@ if [ "$(count 'command="Toggle"')" -eq "$toggles" ]; then echo "ok    old hotkey
 xdotool key ctrl+alt+k; sleep 1; xdotool key Escape; sleep 1
 if [ "$(count 'command="Toggle"')" -gt "$toggles" ]; then echo "ok    new hotkey works"; else echo "FAIL  new hotkey works"; failed=1; fi
 
-SERVER_PID=$(pgrep -P "$APP_PID" -x llama-server)
-kill -TERM "$APP_PID"; sleep 6
-if [ -n "$SERVER_PID" ] && ! kill -0 "$APP_PID" 2>/dev/null && ! kill -0 "$SERVER_PID" 2>/dev/null; then echo "ok    quit stops the server"; else echo "FAIL  quit stops the server"; failed=1; fi
+SERVER_PID=$(pgrep -P "$APP_PID" -x voicetyped)
+kill -TERM "$APP_PID"; wait "$APP_PID" || true
+if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+  echo "ok    desktop exit leaves the service independent"
+  kill -TERM "$SERVER_PID"
+else echo "FAIL  independent service missing"; failed=1; fi
 kill $RECORDER; wait $RECORDER
-# four dictations: each start sound rises (660 then 880 Hz) and each stop sound falls
+# Only live desktop captures play cues. Neither another client nor Retry plays one.
 if python3 -I - "$D/speaker.wav" "$before_cancel" "$before_resume" <<'PY'; then echo "ok    start and stop sounds"; else echo "FAIL  start and stop sounds"; failed=1; fi
 import array, math, sys, wave
 w = wave.open(sys.argv[1]); a = array.array("h"); a.frombytes(w.readframes(w.getnframes()))
@@ -165,5 +257,5 @@ if shapes != ["up", "down"] * 4: sys.exit(1)
 before_cancel, before_resume = (int(size) // w.getsampwidth() for size in sys.argv[2:])
 sys.exit(0 if events[2][-1] < before_cancel < events[3][-1] < before_resume else 1)
 PY
-pkill -P $$; kill $XVFB
+
 exit $failed

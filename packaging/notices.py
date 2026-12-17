@@ -21,6 +21,7 @@ crates = {
 
 # Some crates only ship their license at the workspace root.
 shared = {
+    "tonic-prost": "tonic",  # Same MIT-licensed grpc-rust workspace.
     "alloc-stdlib": "alloc-no-stdlib",
     "libappindicator-sys": "libappindicator",
     "dasp_sample": "anyhow",  # Use the standard Apache 2.0 text.

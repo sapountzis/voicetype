@@ -18,6 +18,8 @@ sh "$scratch/install.sh" --version "$tag" --non-interactive --yes --json
 
 Use a fresh scratch directory. Add `--portable "$folder"` for a dedicated portable folder. For local builds, use `sh install.sh --from target/dist --non-interactive --yes --json`. If releases are unavailable and the user wants a source install, run `./setup --yes` in the checkout. Surface missing system packages for separate authorization.
 
+Every package contains the desktop and its local speech service. For upgrades follow [Updates](../../docs/installation.md#updates). Keep Local apps preferences and registrations intact. Never switch profiles without the user's approval.
+
 To finish an existing installation, run its launcher with `setup --non-interactive --yes --json`. Use `repair` for corrupt models. Reinstall the application for bundled runtime corruption. Preserve model files, history, settings, vocabulary and autostart preferences.
 
 Run the same launcher with `doctor --json`. Require exit 0, status `ready` and `verified: true`. Report the launcher, backend, model folder and desktop session. If desktop testing is pending, tell the user to start Voice Type in X11 and try the configured hotkey in an editor.
