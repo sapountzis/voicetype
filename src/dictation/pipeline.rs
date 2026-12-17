@@ -41,7 +41,8 @@ impl Pipeline {
         let prob = (self.detector)(&self.frame)?;
         let piece = self.segmenter.push(&self.frame, prob);
         let speaking = self.segmenter.speaking();
-        if was != speaking || self.samples <= FRAME_LEN as u32 {
+        // A remote recorder can count silence only up to the last analyzed frame.
+        if was != speaking || self.samples <= FRAME_LEN as u32 || self.samples.is_multiple_of(16 * FRAME_LEN as u32) {
             events.push(Observation::Speech { speaking, samples: self.samples });
         }
         if let Some(samples) = piece {

@@ -176,7 +176,10 @@ def test(home):
         assert len(manager.List(admin.Page(),timeout=3).entries)==1
         quiet = recording()
         silence = bytes(601 * 32000)
-        assert list(stub.Transcribe(frames(quiet,silence),timeout=90))[-1].result.state == v1.NO_SPEECH
+        observations = list(stub.Transcribe(frames(quiet,silence),timeout=90))
+        assert observations[-1].result.state == v1.NO_SPEECH
+        progress = [e.speech.samples for e in observations if e.HasField("speech")]
+        assert all(0 < b - a <= 16000 for a, b in zip([0] + progress, progress + [601 * 16000 + 1]))
         print("Disconnect, commit recovery, simultaneous consumers and no-speech passed")
         workers = [int(pid) for file in Path(f"/proc/{process.pid}/task").glob("*/children")
                    for pid in file.read_text().split()]
