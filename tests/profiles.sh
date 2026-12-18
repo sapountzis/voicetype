@@ -12,6 +12,7 @@ cat >"$tmp/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 echo "$*" >>"$HOME/manager"
+if [ -e "$HOME/offline" ]; then exit 1; fi
 if [[ $* == *'enable --now'* && -f $HOME/fail ]]; then
     rm "$HOME/fail"
     exit 1
@@ -38,9 +39,24 @@ first() { target/release/voicetype --portable "$one" sharing "$@"; }
 second() { target/release/voicetype --portable "$two" sharing "$@"; }
 reg=$HOME/.config/voicetype/local-apps.toml
 units=$HOME/.config/systemd/user
+# The daemon must reject an attempt to start outside socket activation.
+status=0
+timeout 2 target/release/voicetyped --private "$one" || status=$?
+if [ "$status" != 1 ] || [ -e "$one/state/engine.lock" ]; then
+    echo "Unexpected private service startup" >&2
+    exit 1
+fi
+touch "$HOME/offline"
+if first on; then exit 1; fi
+test ! -e "$reg"
+rm "$HOME/offline"
 first on
 cp "$reg" "$tmp/original"
+: >"$HOME/manager"
+target/release/voicetype --portable "$one" --refresh
+if grep -Eq 'enable|disable|reset-failed| start ' "$HOME/manager"; then exit 1; fi
 first on
+grep -q 'reset-failed voicetype.socket voicetype.service' "$HOME/manager"
 cmp "$reg" "$tmp/original"
 if second on; then exit 1; fi
 second off
@@ -59,6 +75,9 @@ fi
 first off
 test -e "$reg"
 second off
+test ! -e "$reg"
+test -e "$two/state/private"
+target/release/voicetype --portable "$two" --refresh
 test ! -e "$reg"
 test ! -e "$units/voicetype.socket"
 test ! -e "$units/voicetype.service"

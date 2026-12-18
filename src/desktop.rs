@@ -1,11 +1,9 @@
 //! Desktop-specific client. Only the result of this client's own stream can
 //! reach the controller. A management notification just invalidates the view.
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::{sleep, timeout};
@@ -41,48 +39,26 @@ impl Desktop {
     }
 
     async fn connect(&self) -> Result<(Speech, Vec<u8>, Runtime)> {
-        let _guard = self.connecting.lock().await;
         timeout(Duration::from_secs(8), async {
-            let registered = profile::advertised(&self.paths)?;
-            let runtime = Runtime::new(&self.paths, registered.is_some())?;
-            let channel = match local::connect(&runtime.public).await {
-                Ok(channel) => channel,
-                Err(err) if registered.is_some() => return Err(err),
-                Err(_) => {
-                    let lock = profile::operation_lock(&self.paths)?;
-                    if let Ok(engine) = local::engine_lock(&self.paths) {
-                        let mut cmd = Command::new(profile::executable()?);
-                        cmd.arg("--private")
-                            .args(&self.paths.portable)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .process_group(0);
-                        drop(engine);
-                        let mut child = cmd.spawn()?;
-                        std::thread::Builder::new().name("service-wait".into()).spawn(move || child.wait())?;
-                    }
-                    drop(lock);
-                    loop {
-                        if let Ok(channel) = local::connect(&runtime.public).await {
-                            break channel;
-                        }
-                        sleep(Duration::from_millis(40)).await;
-                    }
-                }
-            };
+            let _guard = self.connecting.lock().await;
+            let (id, runtime, channel) = profile::connect(&self.paths).await?;
             let mut client = Speech::new(channel);
             let capabilities = client.get_capabilities(Empty {}).await?.into_inner();
             ensure!(
                 capabilities.major == 1
                     && capabilities.format() == Format::PcmS16leMono16000
                     && capabilities.streaming
-                    && registered.is_none_or(|id| id == capabilities.profile),
+                    && id == capabilities.profile,
                 "Incompatible speech service. Run voicetype repair."
             );
-            Ok((client, capabilities.profile, runtime))
+            ensure!(capabilities.ready, "Speech files unavailable. Run voicetype repair.");
+            Ok((client, id, runtime))
         })
-        .await?
+        .await.context("Speech service timed out. Run voicetype doctor.")?
+    }
+
+    pub async fn ready(&self) -> Result<()> {
+        self.connect().await.map(|_| ())
     }
 
     pub async fn admin(&self) -> Result<Admin> {
@@ -94,16 +70,19 @@ impl Desktop {
     }
 
     pub async fn observe(&self, changed: impl Fn()) {
+        let mut delay = 1;
         loop {
             if let Ok(mut admin) = self.admin().await
                 && let Ok(response) = admin.watch(management::Empty {}).await
             {
                 let mut stream = response.into_inner();
                 while let Ok(Some(_)) = stream.message().await {
+                    delay = 1;
                     changed();
                 }
             }
-            sleep(Duration::from_secs(1)).await;
+            sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(30);
         }
     }
 

@@ -11,10 +11,10 @@ const HELP: &str = "Voice Type — offline dictation for Linux
 
 voicetype                         Launch the desktop app
 voicetype setup [--dry-run]       Prepare and verify offline speech recognition
-voicetype doctor                  Verify the runtime and model checksums
+voicetype doctor [--probe]        Check files and listener. --probe activates and checks the API
 voicetype repair                  Replace damaged or missing model files
-voicetype sharing                 Show the Local apps registration
-voicetype sharing on|off          Register this profile or make it private
+voicetype sharing                 Show the speech service registration
+voicetype sharing on|off          Enable or stop dictation for this profile
 voicetype sharing switch          Explicitly replace another registered profile
 voicetype models list             Show the model files and their location
 
@@ -30,6 +30,10 @@ fn print_report(report: &Report, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string(report)?);
     } else {
         println!("Voice Type · {} · {} · {}", report.status, report.mode, report.backend.name());
+        if let (Some(installed), Some(registered), Some(listening)) = (report.installed, report.registered, report.listening) {
+            println!("Service installed {installed} · Registered {registered} · Listening {listening} · Models verified {}", report.verified);
+            if let Some(ready) = report.api_ready { println!("API and profile ready {ready}"); }
+        }
         for file in &report.files {
             println!("{}", file.display());
         }
@@ -49,6 +53,7 @@ fn run(json: bool) -> Result<bool> {
     let mut backend = None;
     let mut yes = false;
     let mut unattended = json || !io::stdin().is_terminal();
+    let mut probe = false;
     let mut dry_run = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| anyhow::anyhow!("{arg} needs a value"));
@@ -71,6 +76,7 @@ fn run(json: bool) -> Result<bool> {
                     _ => bail!("Choose auto, cpu or vulkan"),
                 })
             }
+            "--probe" if command.as_deref() == Some("doctor") => probe = true,
             "--dry-run" => dry_run = true,
             "--yes" | "-y" => yes = true,
             "--non-interactive" => unattended = true,
@@ -95,14 +101,12 @@ fn run(json: bool) -> Result<bool> {
     };
     match command.as_str() {
         "--drain" => {
-            let _guard = profile::operation_lock(&paths)?;
+            let _guard = std::env::var_os("XDG_RUNTIME_DIR").map(|_| profile::operation_lock(&paths)).transpose()?;
             let _idle = profile::drain(&paths)?;
             return Ok(true);
         }
         "--refresh" => {
-            if profile::registration_id(&paths)?.is_some() && profile::managed() {
-                profile::set(&paths, true, false)?;
-            }
+            profile::refresh(&paths)?;
             return Ok(true);
         }
         "status" | "on" | "off" | "switch" => {
@@ -113,7 +117,7 @@ fn run(json: bool) -> Result<bool> {
             if json {
                 println!("{}", serde_json::json!({"registered":registered}));
             } else {
-                println!("Local apps · {}", if registered { "registered" } else { "private" });
+                println!("Speech service · {}", if registered { "registered" } else { "unregistered" });
             }
             return Ok(true);
         }
@@ -133,9 +137,23 @@ fn run(json: bool) -> Result<bool> {
         _ => dry_run || !yes,
     };
     let mut report = provision::inspect(&paths, &options, verify)?;
-    if command == "doctor" && profile::registration_id(&paths)?.is_some() && profile::advertised(&paths)?.is_none() {
-        report.issues.push("Local apps is registered but unavailable. Run voicetype sharing on in a systemd user session.".into());
-        report.status = "error";
+    if command == "doctor" {
+        report.installed = Some(profile::executable()?.is_file());
+        report.registered = Some(profile::registration_id(&paths)?.is_some());
+        report.listening = Some(profile::listening(&paths).unwrap_or(false));
+        if report.registered == Some(false) {
+            report.issues.push("Profile unregistered. Run voicetype sharing on or explicitly switch with voicetype sharing switch.".into());
+        } else if report.listening == Some(false) {
+            report.issues.push("Check your systemd user session and voicetype.socket. Run voicetype sharing on to repair.".into());
+        } else if probe {
+            let client = voicetype::desktop::Desktop::new(paths.clone());
+            let check = tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(client.ready());
+            report.api_ready = Some(check.is_ok());
+            if let Err(e) = check {
+                report.issues.push(format!("Speech service probe failed. {e:#}"));
+            }
+        }
+        if !report.issues.is_empty() { report.status = "error"; }
     }
     if dry_run || command == "doctor" || command == "models" || !report.issues.is_empty() {
         print_report(&report, json)?;
@@ -150,13 +168,20 @@ fn run(json: bool) -> Result<bool> {
         ensure!(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"), "Setup cancelled");
         yes = true;
     }
-    let report = provision::setup(&paths, &options, yes, &CancellationToken::new(), |p| {
+    let mut report = provision::setup(&paths, &options, yes, &CancellationToken::new(), |p| {
         if io::stderr().is_terminal() {
             eprint!("\r{} · {:.0}%   ", p.stage, p.done as f64 * 100. / p.total as f64);
         }
     })?;
     if io::stderr().is_terminal() {
         eprintln!();
+    }
+    if profile::registration_id(&paths)?.is_none() {
+        report.status = "unregistered";
+        eprintln!("Speech files prepared. Open Voice Type or run voicetype sharing on to enable dictation.");
+    } else if !profile::listening(&paths).unwrap_or(false) {
+        report.status = "unavailable";
+        eprintln!("Speech files prepared. Check voicetype.socket in your systemd user session.");
     }
     print_report(&report, json)?;
     Ok(true)

@@ -284,6 +284,7 @@ main() {
   setup_step "build voicetype" step_build
   setup_step "llama.cpp CPU" step_llama cpu
   setup_step "llama.cpp Vulkan" step_llama vulkan
+  exec 8<&-  # The updated daemon can now take its shared installation lock.
   if [ "$build_only" = 1 ]; then
     if [ -x target/release/voicetyped ]; then ./run.sh --refresh; fi
     return

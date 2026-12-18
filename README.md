@@ -56,7 +56,7 @@ Press <kbd>Ctrl</kbd> + <kbd>Space</kbd> in a text field and speak after the ton
 
 Choose **Open voicetype** in the system tray to see **History** and copy a previous transcript. **Retry desktop** transcribes your last microphone recording again and copies the result to the clipboard.
 
-Voice Type includes a local speech service in the same installation. Other apps on your account can [transcribe audio offline](docs/service.md) when **Settings → Local apps** is enabled. Saved transcripts appear as **Other app** in History. They leave the clipboard, paste target and desktop recording alone.
+Voice Type uses one [local speech service](docs/service.md) per Linux user. Dictation requires a systemd user session. Apps on your account can transcribe audio offline and save results as **Other app** in History. They leave the clipboard, paste target and desktop recording alone.
 
 ## Features
 

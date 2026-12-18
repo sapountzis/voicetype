@@ -2,7 +2,7 @@
 # End to end on a private X display (Xvfb) and D-Bus session; jfk.wav is the microphone through a private ALSA config,
 # the speaker a recorded null sink on a private PipeWire. Nothing reaches your desktop, clipboard or audio.
 # Only the executable, runtime and model files are shared with the checkout.
-# Usage: tests/desktop.sh [--welcome]   (needs Xvfb, metacity, xdotool, xwininfo, xed, gnome-terminal, sox, import,
+# Usage: tests/desktop.sh [--welcome|--offline]   (needs Xvfb, metacity, xdotool, xwininfo, xed, gnome-terminal, sox, import,
 #                            pipewire, wireplumber, pw-record, dbus-run-session, python3-xlib, xclip;
 #                            uses target/release/voicetype and inference/)
 set -uo pipefail
@@ -15,14 +15,16 @@ if [ -z "${DESKTOP_TEST_INNER:-}" ]; then
   export XDG_RUNTIME_DIR=$(mktemp -d /tmp/vt-desktop-XXXXXXXX)
   trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
   mkdir -p "$D" "$HOME" "$ROOT/target" "$ROOT/inference" "$ROOT/state"
-  # A previous login had Local apps enabled, but the manager is offline.
+  # Exercise recovery of a stopped socket and first-run consent separately.
   mkdir -p "$D/xdg/config/voicetype"
-  cat >"$D/xdg/config/voicetype/local-apps.toml" <<EOF
+  if [ "$WELCOME" != --welcome ]; then
+    cat >"$D/xdg/config/voicetype/local-apps.toml" <<EOF
 executable = "$SOURCE/target/release/voicetyped"
 portable = "$ROOT"
 data = "$ROOT/state"
 id = "1270e8a4-60eb-4fac-ae6e-cd11220c5fb1"
 EOF
+  fi
   cp "$SOURCE/run.sh" "$ROOT/"
   ln -s "$SOURCE/target/release" "$ROOT/target/release"
   ln -s "$SOURCE"/{vendor,tests} "$ROOT/"
@@ -81,7 +83,28 @@ code = d.keysym_to_keycode(XK.string_to_keysym("Escape"))
 root.grab_key(code, 0, False, X.GrabModeAsync, X.GrabModeAsync, onerror=lambda *a: caught.append(1)); d.sync()
 raise SystemExit(1 if caught else 0)'; }
 
-trap 'pkill -P $$ || true' EXIT
+# Simulate the manager only. Pass a real inherited fd to the release daemon.
+mkdir "$D/bin"
+export PATH="$D/bin:$PATH"
+cat >"$D/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+echo "$*" >>"$D/manager"
+if [ "$WELCOME" = --offline ]; then exit 1; fi
+case "$*" in
+  *" show "*) printf 'UnitFileState=enabled\nActiveState=inactive\n' ;;
+  *" start voicetype.socket"|*" enable --now voicetype.socket")
+    sock=$XDG_RUNTIME_DIR/voicetype/transcription-v1.sock
+    rm -f "$sock"
+    systemd-socket-activate -E HOME -E XDG_RUNTIME_DIR -E XDG_CONFIG_HOME -l "$sock" \
+      "$ROOT/target/release/voicetyped" --activated "$ROOT" </dev/null >>"$D/service.log" 2>&1 &
+    echo $! >"$D/service.pid"
+    for _ in {1..100}; do [ -S "$sock" ] && break; sleep .02; done
+    chmod 600 "$sock" ;;
+esac
+STUB
+chmod +x "$D/bin/systemctl"
+trap 'if [ -f "$D/service.pid" ]; then kill "$(cat "$D/service.pid")" 2>/dev/null || true; fi; pkill -P $$ || true' EXIT
 pipewire >"$D/pipewire.log" 2>&1 &
 sleep 1
 wireplumber >"$D/wireplumber.log" 2>&1 &
@@ -93,8 +116,20 @@ touch "$D/target.txt"
 xed "$D/target.txt" >/dev/null 2>&1 &
 sleep 3
 rm -f "$ROOT/state/settings.toml"   # the default hotkey
-"$ROOT/run.sh" sharing --json | grep -q '"registered":true' || exit 1
+if [ "$WELCOME" != --welcome ]; then
+  "$ROOT/run.sh" sharing --json | grep -q '"registered":true' || exit 1
+fi
 ALSA_CONFIG_PATH=$D/asound.conf "$ROOT/run.sh" >"$D/app.log" 2>&1 & APP_PID=$!
+if [ "$WELCOME" = --offline ]; then
+  wait_for 'event="setup.checked"' || exit 1
+  grep -q ' show voicetype.socket' "$D/manager" || exit 1
+  if new | grep -q 'event="desktop.initialized"' || [ -e "$ROOT/state/engine.lock" ] || [ -e "$D/service.pid" ]; then
+    echo "FAIL  desktop claimed a speech service without a user manager"
+    exit 1
+  fi
+  echo "ok    unavailable manager leaves dictation off"
+  exit 0
+fi
 if [ "$WELCOME" = --welcome ]; then
   wait_for 'event="setup.checked"' || exit 1
   timeout 10 xdotool search --onlyvisible --sync --name '^voicetype$' windowactivate --sync || exit 1
@@ -102,6 +137,10 @@ if [ "$WELCOME" = --welcome ]; then
   sleep 1
   shot welcome
   xdotool key Tab Tab Return
+  wait_for 'event="setup.completed"' || exit 1
+  sleep 1
+  [ ! -e "$D/service.pid" ] || exit 1
+  xdotool key Return
   wait_for 'event="desktop.initialized"' || exit 1
   sleep 1
   xdotool key ctrl+space; sleep 2; xdotool key ctrl+space
@@ -116,16 +155,17 @@ if [ "$WELCOME" = --welcome ]; then
   grep -Fq "$ROOT/run.sh" "$HOME/.config/autostart/voicetype.desktop" || exit 1
   wait_for 'event="ui.ready" window="main"' || exit 1
   echo "ok    first run, practice paste and start at login"
-  service_pid=$(pgrep -P "$APP_PID" -x voicetyped)
+  service_pid=$(cat "$D/service.pid")
   kill -TERM "$APP_PID" "$service_pid"
   exit 0
 fi
 wait_for 'event="desktop.initialized"' || { cat "$D/app.log"; exit 1; }
+[ "$(grep -c ' start voicetype.socket' "$D/manager")" = 1 ] || exit 1
 check "desktop ready before model load" 'event="desktop.initialized"'
 wait_for 'event="ui.ready" window="main"' || exit 1
 if flock -n "$ROOT/target/release" true; then echo "FAIL  running desktop permits upgrade"; exit 1; fi
 echo "ok    running desktop prevents upgrade"
-if pgrep -P "$(pgrep -P "$APP_PID" -x voicetyped || echo 0)" -x llama-server; then
+if pgrep -P "$(cat "$D/service.pid")" -x llama-server; then
   echo "FAIL  loaded a model without audio"; failed=1
 fi
 
@@ -194,9 +234,9 @@ if [ -x "$SOURCE/target/grpc-env/bin/python" ]; then
 fi
 
 # Terminate only the test service. Retry must reconnect and copy without paste.
-service_pid=$(pgrep -P "$APP_PID" -x voicetyped)
+service_pid=$(cat "$D/service.pid")
 kill -TERM "$service_pid" || exit 1
-for _ in {1..80}; do kill -0 "$service_pid" 2>/dev/null || break; sleep .1; done
+for _ in {1..80}; do [ ! -e "/proc/$service_pid/exe" ] && break; sleep .1; done
 printf sentinel | xclip -selection clipboard
 xdotool mousemove --window "$W" $((2 * MID - 72)) 32 click 1
 wait_for 'outcome="copied"' 120 || exit 1
@@ -224,7 +264,7 @@ if [ "$(count 'command="Toggle"')" -eq "$toggles" ]; then echo "ok    old hotkey
 xdotool key ctrl+alt+k; sleep 1; xdotool key Escape; sleep 1
 if [ "$(count 'command="Toggle"')" -gt "$toggles" ]; then echo "ok    new hotkey works"; else echo "FAIL  new hotkey works"; failed=1; fi
 
-SERVER_PID=$(pgrep -P "$APP_PID" -x voicetyped)
+SERVER_PID=$(cat "$D/service.pid")
 kill -TERM "$APP_PID"; wait "$APP_PID" || true
 if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
   echo "ok    desktop exit leaves the service independent"

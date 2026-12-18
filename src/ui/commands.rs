@@ -12,7 +12,7 @@ use crate::config::{Paths, Settings};
 use crate::desktop::Desktop;
 use crate::dictation::ports::{CancelSource, Command, Phase, RetrySource};
 use crate::history::Entry;
-use crate::service::{management as api, profile};
+use crate::service::management as api;
 
 pub struct AppState {
     pub commands: mpsc::UnboundedSender<Command>,
@@ -100,7 +100,6 @@ pub struct SettingsView {
     hotkey: String,
     hotkey_error: Option<String>,
     start_at_login: bool,
-    sharing: bool,
 }
 
 #[tauri::command]
@@ -112,7 +111,6 @@ pub fn settings_get(state: State<'_, AppState>) -> Res<SettingsView> {
             warn!(event = "autostart.read_failed");
             false
         }),
-        sharing: profile::registration_id(&state.paths).map_err(unavailable)?.is_some(),
     })
 }
 
@@ -156,10 +154,4 @@ pub async fn vocabulary_get(state: State<'_, AppState>) -> Res<String> {
 pub async fn vocabulary_set(state: State<'_, AppState>, content: String) -> Res<()> {
     state.speech.admin().await.map_err(unavailable)?.write_vocabulary(api::Vocabulary { content }).await.map_err(unavailable)?;
     Ok(())
-}
-
-#[tauri::command]
-pub async fn sharing_set(state: State<'_, AppState>, on: bool) -> Res<()> {
-    let paths = state.paths.clone();
-    tauri::async_runtime::spawn_blocking(move || profile::set(&paths, on, false)).await.map_err(unavailable)?.map_err(|e| e.to_string())
 }

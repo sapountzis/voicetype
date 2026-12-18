@@ -338,30 +338,12 @@ $("login").onchange = async (e) => {
   }
 };
 
-$("sharing").onchange = async (e) => {
-  const toggle = e.target;
-  const error = $("sharing-error");
-  toggle.disabled = true;
-  error.hidden = true;
-  try {
-    await invoke("sharing_set", { on: toggle.checked });
-  } catch (reason) {
-    toggle.checked = !toggle.checked;
-    error.textContent = String(reason);
-    error.hidden = false;
-  } finally {
-    toggle.disabled = false;
-  }
-};
-
 async function loadSettings() {
   const s = await invoke("settings_get").catch(() => null);
   if (!s || capturing) return;
   hotkey = s.hotkey;
   showHotkey(s.hotkey_error ?? undefined);
   $("login").checked = s.start_at_login;
-  $("sharing").checked = s.sharing;
-  $("sharing").disabled = false;
   const vocabulary = await invoke("vocabulary_get").catch(() => null);
   $("vocabulary").disabled = vocabulary === null && !dirty;
   report("vocabulary", vocabulary === null ? "Vocabulary unavailable. Check the speech service and retry." : null);

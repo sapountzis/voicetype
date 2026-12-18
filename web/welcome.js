@@ -33,8 +33,17 @@ async function openApp() {
   $("list").focus();
 }
 
-async function practice() {
-  await invoke("start_desktop");
+function servicePrompt(registered) {
+  $("welcome-title").textContent = registered ? "Speech service unavailable" : "Enable the speech service";
+  $("intro").textContent = "Dictation uses a service in your systemd user session. Apps on your Linux account can transcribe audio and save text in History, even after you quit Voice Type.";
+  feedback.textContent = registered
+    ? "Run voicetype doctor to check the service or voicetype sharing on to repair it."
+    : "Close this window to leave dictation off. To replace another profile, run voicetype sharing switch.";
+  action(registered ? "Retry" : "Enable speech service", () => practice(!registered));
+}
+
+async function practice(enable = false) {
+  await invoke("start_desktop", { enable });
   const settings = await invoke("settings_get");
   $("welcome-title").textContent = "Try your first dictation";
   $("intro").textContent = `Press ${settings.hotkey}, speak, then press it again to paste your words here.`;
@@ -87,6 +96,8 @@ async function begin(report, options) {
     transfer.hidden = true;
     unlisten();
   }
+  const [, , , registered] = await invoke("setup_info");
+  if (!registered) return servicePrompt(false);
   action("Start dictating", practice);
   await practice();
 }
@@ -94,13 +105,14 @@ async function begin(report, options) {
 async function init() {
   const info = await invoke("setup_info");
   if (!info) return openApp();
-  const [report, options, microphone] = info;
+  const [report, options, microphone, registered] = info;
   if (report.desktop_session === "wayland") {
     $("welcome-title").textContent = "Sign in with X11";
     $("intro").textContent = "Voice Type needs an X11 session for the global hotkey and paste. Choose X11 at login and reopen Voice Type.";
     button.hidden = true;
     return;
   }
+  if (report.status === "ready") return servicePrompt(registered);
   $("mic").textContent = microphone ? "Detected" : "Connect before dictating";
   $("engine").textContent = `Qwen3-ASR · ${report.backend === "vulkan" ? "Vulkan GPU" : "CPU"}`;
   $("space").textContent = report.free_bytes == null ? "Unknown" : gb(report.free_bytes);
@@ -108,7 +120,7 @@ async function init() {
   $("backend").value = options.backend;
   $("model-folder").oninput = () => { button.textContent = "Verify and set up · up to 2.52 GB"; };
   $("checks").hidden = false;
-  feedback.textContent = report.issues.join(" ") || "One download, then dictation works offline.";
+  feedback.textContent = report.issues.join(" ") || "Dictation runs offline. Apps on your Linux account can use the speech service and save text in History.";
   action(report.download_bytes ? `Download and set up · ${gb(report.download_bytes)}` : "Verify and set up", () => begin(report, options));
 }
 

@@ -57,7 +57,7 @@ Version: $version
 Architecture: $arch
 Maintainer: Voice Type <sapountzis@users.noreply.github.com>
 Description: Offline speech dictation for the X11 desktop
-Depends: bash, coreutils, curl, ca-certificates, libwebkit2gtk-4.1-0, libgtk-3-0t64, libayatana-appindicator3-1, libasound2t64, libdbus-1-3, libssl3t64, libgomp1, libstdc++6, libc6 (>= 2.39)
+Depends: systemd, bash, coreutils, curl, ca-certificates, libwebkit2gtk-4.1-0, libgtk-3-0t64, libayatana-appindicator3-1, libasound2t64, libdbus-1-3, libssl3t64, libgomp1, libstdc++6, libc6 (>= 2.39)
 Recommends: libvulkan1
 EOF
 chmod 755 "$deb/DEBIAN"

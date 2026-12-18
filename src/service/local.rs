@@ -41,30 +41,27 @@ pub fn check_socket(path: &Path) -> Result<()> {
 #[derive(Clone)]
 pub struct Runtime {
     pub root: PathBuf,
-    pub directory: PathBuf,
     pub public: PathBuf,
     pub management: PathBuf,
     pub worker: PathBuf,
 }
 
 impl Runtime {
-    pub fn new(paths: &Paths, registered: bool) -> Result<Self> {
-        Self::for_data(&data_dir(paths)?, registered)
+    pub fn new(paths: &Paths) -> Result<Self> {
+        Self::for_data(&data_dir(paths)?)
     }
 
-    pub(super) fn for_data(data: &Path, registered: bool) -> Result<Self> {
+    pub(super) fn for_data(data: &Path) -> Result<Self> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute());
-        ensure!(!registered || runtime.is_some(), "Local apps requires a user runtime directory");
-        let root = runtime.map(|p| p.join("voicetype")).unwrap_or_else(|| PathBuf::from(format!("/tmp/voicetype-{}", geteuid().as_raw())));
+        let root = runtime.context("Speech requires XDG_RUNTIME_DIR in a systemd user session")?.join("voicetype");
         private_dir(&root)?;
         let digest = format!("{:x}", Sha256::digest(data.as_os_str().as_encoded_bytes()));
         let directory = root.join(&digest[..20]);
         private_dir(&directory)?;
         Ok(Self {
-            public: if registered { root.join(SOCKET) } else { directory.join(SOCKET) },
+            public: root.join(SOCKET),
             management: directory.join("admin.sock"),
             worker: directory.join("asr.sock"),
-            directory,
             root,
         })
     }
@@ -116,13 +113,12 @@ fn incoming(listener: UnixListener) -> impl tokio_stream::Stream<Item = std::io:
     })
 }
 
-pub async fn serve(paths: Paths, profile: Vec<u8>, inherited: Option<StdListener>) -> Result<()> {
+pub async fn serve(paths: Paths, profile: Vec<u8>, listener: StdListener) -> Result<()> {
     let starting = super::profile::installation_lock()?;
     let _lock = engine_lock(&paths)?;
     drop(starting);
-    let registered = inherited.is_some();
-    let runtime = Runtime::new(&paths, registered)?;
-    let public = if let Some(listener) = inherited {
+    let runtime = Runtime::new(&paths)?;
+    let public = {
         use rustix::net::{SocketType, sockopt};
         check_socket(&runtime.public)?;
         ensure!(
@@ -133,8 +129,6 @@ pub async fn serve(paths: Paths, profile: Vec<u8>, inherited: Option<StdListener
         );
         listener.set_nonblocking(true)?;
         UnixListener::from_std(listener)?
-    } else {
-        bind(&runtime.public)?
     };
     let management = bind(&runtime.management)?;
     // A hard stop can leave the worker's pathname behind. Only the holder
@@ -158,7 +152,7 @@ pub async fn serve(paths: Paths, profile: Vec<u8>, inherited: Option<StdListener
         r = speech => r,
         r = &mut admin => r,
         _ = term.recv() => Ok(()),
-        _ = service.maintenance(registered) => {
+        _ = service.maintenance() => {
             // Give Drain its acknowledgement even with long-running Watch streams.
             let _ = timeout(Duration::from_millis(500), &mut admin).await;
             Ok(())
@@ -166,17 +160,13 @@ pub async fn serve(paths: Paths, profile: Vec<u8>, inherited: Option<StdListener
     };
     service.0.model.unload().await;
     let _ = fs::remove_file(runtime.management);
-    if !registered {
-        let _ = fs::remove_file(runtime.public);
-    }
     result.map_err(Into::into)
 }
 
 impl Service {
-    async fn maintenance(&self, registered: bool) {
+    async fn maintenance(&self) {
         let mut tick = interval(Duration::from_secs(2));
         let mut cleanup = interval(Duration::from_secs(60));
-        let mut last_use = tokio::time::Instant::now();
         loop {
             tokio::select! {
                 _ = self.0.shutdown.cancelled() => return,
@@ -190,15 +180,6 @@ impl Service {
                     if *self.0.available.borrow()!=ready {
                         self.0.available.send_replace(ready);
                         self.changed();
-                    }
-                    if !registered {
-                        let mut ledger = self.0.ledger.lock().unwrap();
-                        if self.0.revision.receiver_count()>0 || ledger.busy() {
-                            last_use = tokio::time::Instant::now();
-                        } else if last_use.elapsed()>=Duration::from_secs(300) {
-                            ledger.draining = true;
-                            return;
-                        }
                     }
                 }
             }

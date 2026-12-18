@@ -84,6 +84,14 @@ pub struct Report {
     pub download_bytes: u64,
     pub free_bytes: Option<u64>,
     pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registered: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listening: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_ready: Option<bool>,
     pub desktop_session: &'static str,
     pub issues: Vec<String>,
 }
@@ -190,6 +198,10 @@ pub fn inspect(paths: &Paths, options: &Options, verify: bool) -> Result<Report>
         free_bytes,
         issues,
         desktop_session,
+        installed: None,
+        registered: None,
+        listening: None,
+        api_ready: None,
         verified: verify && status == "ready",
         mode: if paths.portable.is_some() { "portable" } else { "standard" },
     })

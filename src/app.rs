@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::desktop::Desktop;
+use crate::service::profile;
 use crate::audio::{LastRecording, Microphone, recording_sound};
 use crate::autostart::Autostart;
 use crate::config::{Paths, Settings};
@@ -77,11 +78,13 @@ fn desktop(paths: Paths) -> anyhow::Result<i32> {
             commands::start_at_login_set,
             commands::vocabulary_set,
             commands::vocabulary_get,
-            commands::sharing_set,
         ])
         .setup(move |app| {
-            if report.status == "ready" && report.desktop_session != "wayland" {
-                setup(app.handle(), paths.clone())?;
+            let speech = Desktop::new(paths.clone());
+            if report.status == "ready" && report.desktop_session != "wayland"
+                && tauri::async_runtime::block_on(speech.ready()).is_ok()
+            {
+                setup(app.handle(), paths.clone(), speech)?;
             } else {
                 open_main(app.handle());
             }
@@ -107,13 +110,14 @@ fn desktop(paths: Paths) -> anyhow::Result<i32> {
 }
 
 #[tauri::command]
-fn setup_info(app: AppHandle<Wry>, paths: tauri::State<Paths>) -> Result<Option<(Report, Options, bool)>, String> {
+fn setup_info(app: AppHandle<Wry>, paths: tauri::State<Paths>) -> Result<Option<(Report, Options, bool, bool)>, String> {
     use cpal::traits::HostTrait;
     if app.try_state::<AppState>().is_some() { return Ok(None); }
     let (report, options) = inspect(&paths).map_err(|e| e.to_string())?;
     let mic = cpal::default_host().default_input_device().is_some();
     info!(event = "setup.checked", microphone = mic);
-    Ok(Some((report, options, mic)))
+    let registered = profile::registration_id(&paths).map_err(|e| e.to_string())?.is_some();
+    Ok(Some((report, options, mic, registered)))
 }
 
 #[tauri::command]
@@ -147,23 +151,31 @@ fn pause_setup(app: AppHandle<Wry>) {
 }
 
 #[tauri::command]
-fn start_desktop(app: AppHandle<Wry>, paths: tauri::State<Paths>) -> Result<(), String> {
+async fn start_desktop(app: AppHandle<Wry>, enable: bool) -> Result<(), String> {
     if app.try_state::<AppState>().is_some() { return Ok(()); }
+    let paths = app.state::<Paths>().inner().clone();
     let (report, _) = inspect(&paths).map_err(|e| e.to_string())?;
     if report.status != "ready" { return Err("Setup is incomplete".into()); }
-    setup(&app, paths.inner().clone()).map_err(|e| format!("{e:#}"))
+    if enable && profile::registration_id(&paths).map_err(|e| e.to_string())?.is_none() {
+        let profile_paths = paths.clone();
+        tauri::async_runtime::spawn_blocking(move || profile::set(&profile_paths, true, false))
+            .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+    }
+    let speech = Desktop::new(paths.clone());
+    speech.ready().await.map_err(|e| format!("{e:#}"))?;
+    if app.try_state::<AppState>().is_some() { return Ok(()); }
+    setup(&app, paths, speech).map_err(|e| format!("{e:#}"))
 }
 
 fn initialize<T, E>(stage: &'static str, result: Result<T, E>) -> Result<T, E> {
     result.inspect_err(|_| error!(event = "desktop.init_failed", stage))
 }
 
-fn setup(app: &AppHandle<Wry>, paths: Paths) -> anyhow::Result<()> {
+fn setup(app: &AppHandle<Wry>, paths: Paths, speech: Desktop) -> anyhow::Result<()> {
     let started = Instant::now();
     initialize("settings_dir", std::fs::create_dir_all(paths.settings.parent().unwrap()))?;
     initialize("history_dir", std::fs::create_dir_all(paths.history.parent().unwrap()))?;
     initialize("tray_dir", std::fs::create_dir_all(&paths.tray))?;
-    let speech = Desktop::new(paths.clone());
     let (controller, channels) = Controller::new(Deps {
         microphone: Arc::new(Microphone { path: paths.last_recording.clone() }),
         last_recording: Arc::new(LastRecording { path: paths.last_recording.clone() }),

@@ -1,5 +1,4 @@
-//! Registration belongs to a specific installation and profile. Private
-//! desktop instances never claim the per-user listener as a side effect.
+//! One registered installation and profile per systemd user session.
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -76,7 +75,7 @@ impl Registration {
 
     fn unit(&self) -> Result<String> {
         fn quote(path: &Path) -> Result<String> {
-            let path = path.to_str().context("Use UTF-8 paths to enable Local apps")?;
+            let path = path.to_str().context("Use UTF-8 paths to enable the speech service")?;
             ensure!(!path.contains(['\n', '\r', '\0']), "Invalid installation path");
             Ok(format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%")))
         }
@@ -100,30 +99,60 @@ pub fn registration_id(paths: &Paths) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-pub fn advertised(paths: &Paths) -> Result<Option<Vec<u8>>> {
-    let id = registration_id(paths)?;
-    if id.is_none() || std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-        return Ok(None);
+pub fn listening(paths: &Paths) -> Result<bool> {
+    let runtime = Runtime::new(paths)?;
+    Ok(local::check_socket(&runtime.public).is_ok() && systemctl(&["is-active", SOCKET]).is_ok())
+}
+
+fn needs_start(properties: &str) -> Result<bool> {
+    let enabled = properties.lines().any(|v| v == "UnitFileState=enabled");
+    let active = properties.lines().find_map(|v| v.strip_prefix("ActiveState="));
+    match (enabled, active) {
+        (true, Some("inactive" | "activating")) => Ok(true),
+        (true, Some("active")) => Ok(false),
+        _ => bail!("Check systemctl --user status voicetype.socket. Run voicetype sharing on to repair."),
     }
-    let runtime = Runtime::new(paths, true)?;
-    Ok(if runtime.public.try_exists()? { id } else { None })
+}
+
+/// Called under the desktop connection deadline. Healthy connections never run systemctl.
+pub async fn connect(paths: &Paths) -> Result<(Vec<u8>, Runtime, tonic::transport::Channel)> {
+    let id = registration_id(paths)?.context("Register this installation with voicetype sharing on.")?;
+    let runtime = Runtime::new(paths)?;
+    if let Ok(channel) = local::connect(&runtime.public).await {
+        return Ok((id, runtime, channel));
+    }
+    let _operation = operation_lock(paths)?;
+    ensure!(registration_id(paths)?.as_ref() == Some(&id), "Speech profile changed. Retry.");
+    let run = |args: &[&str]| -> Result<_> {
+        let mut cmd = tokio::process::Command::new("systemctl");
+        cmd.kill_on_drop(true).env("XDG_CONFIG_HOME", config()?).args(["--user", "--no-ask-password"]).args(args);
+        Ok(cmd)
+    };
+    let state = run(&["show", SOCKET, "-p", "UnitFileState", "-p", "ActiveState"])?.output().await
+        .context("Speech requires a systemd user session.")?;
+    ensure!(state.status.success(), "Check your systemd user session and voicetype.socket.");
+    if needs_start(&String::from_utf8_lossy(&state.stdout))? {
+        ensure!(run(&["start", SOCKET])?.output().await?.status.success(), "Could not start voicetype.socket. Run voicetype doctor.");
+    }
+    let channel = local::connect(&runtime.public).await.context("Speech listener unavailable. Run voicetype sharing on to repair.")?;
+    Ok((id, runtime, channel))
 }
 
 fn systemctl(args: &[&str]) -> Result<()> {
     let mut cmd = Command::new("systemctl");
     cmd.env("XDG_CONFIG_HOME", config()?).args(["--user", "--no-ask-password"]).args(args);
     let status = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-    ensure!(status.success(), "Could not update Local apps. Check systemctl --user status voicetype.socket.");
+    ensure!(status.success(), "Could not update the speech service. Check systemctl --user status voicetype.socket.");
     Ok(())
 }
 
-pub fn managed() -> bool {
+fn managed() -> bool {
     std::env::var_os("XDG_RUNTIME_DIR").is_some() && systemctl(&["show-environment"]).is_ok()
 }
 
 pub fn operation_lock(paths: &Paths) -> Result<File> {
-    let lock = File::create(Runtime::new(paths, false)?.root.join("profile.lock"))?;
-    lock.try_lock().context("Local apps is changing. Try again shortly.")?;
+    let lock = File::create(Runtime::new(paths)?.root.join("profile.lock"))?;
+    lock.try_lock().context("The speech service is changing. Try again shortly.")?;
     Ok(lock)
 }
 
@@ -159,7 +188,7 @@ fn drain_data(data: &Path) -> Result<File> {
     if file.try_lock().is_ok() {
         return Ok(file);
     }
-    let path = Runtime::for_data(data, false)?.management;
+    let path = Runtime::for_data(data)?.management;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -191,8 +220,8 @@ pub fn set(paths: &Paths, enable: bool, switch: bool) -> Result<()> {
         fs::write(paths.settings.with_file_name("private"), "")?;
         return Ok(());
     }
-    ensure!(!enable || crate::provision::configured(paths), "Complete speech setup before enabling Local apps.");
-    ensure!(managed(), "Local apps requires a systemd user session. Desktop dictation is still available.");
+    ensure!(!enable || crate::provision::configured(paths), "Complete speech setup before enabling the speech service.");
+    ensure!(managed(), "Dictation requires a systemd user session.");
     ensure!(ours || old.is_none() || switch, "Another profile is registered. Run voicetype sharing switch to replace it.");
     let units = config()?.join("systemd/user");
     for name in [SOCKET, SERVICE] {
@@ -217,13 +246,19 @@ pub fn set(paths: &Paths, enable: bool, switch: bool) -> Result<()> {
     }
     let _current = drain_data(&data)?;
     let _previous = old.as_ref().filter(|r| r.data != data && r.data.is_dir()).map(|r| drain_data(&r.data)).transpose()?;
-    if old.is_some() {
+    if old.is_some() && (units.join(SOCKET).try_exists()? || systemctl(&["is-active", SOCKET]).is_ok()) {
         systemctl(&["disable", "--now", SOCKET])?;
+    }
+    drop(_previous);
+    drop(_current);
+    if enable && old.is_some() {
+        // Explicit repair can clear the activation rate limit once.
+        let _ = systemctl(&["reset-failed", SOCKET, SERVICE]);
     }
     if let Err(e) = apply(new.as_ref()) {
         let _ = systemctl(&["disable", "--now", SOCKET]);
         if apply(old.as_ref()).is_err() {
-            bail!("Could not restore Local apps. Run voicetype sharing on to repair.");
+            bail!("Could not restore the speech service. Run voicetype sharing on to repair.");
         }
         return Err(e);
     }
@@ -238,11 +273,37 @@ pub fn set(paths: &Paths, enable: bool, switch: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn after_setup(paths: &Paths) -> Result<()> {
-    let publish = registration_id(paths)?.is_some()
-        || (paths.portable.is_none() && !paths.settings.with_file_name("private").exists() && read()?.is_none());
-    if publish && managed() {
-        set(paths, true, false)?;
+pub fn refresh(paths: &Paths) -> Result<()> {
+    // The executable path is stable across upgrades. Preserve the user's unit state.
+    if registration_id(paths)?.is_some() && managed() {
+        systemctl(&["daemon-reload"])?;
     }
     Ok(())
+}
+
+pub fn after_setup(paths: &Paths) -> Result<()> {
+    if paths.portable.is_none() && !paths.settings.with_file_name("private").exists() && read()?.is_none() {
+        set(paths, true, false)?;
+    } else {
+        refresh(paths)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_start;
+
+    #[test]
+    fn only_recover_enabled_sockets() {
+        for state in ["inactive", "activating"] {
+            assert!(needs_start(&format!("ActiveState={state}\nUnitFileState=enabled\n")).unwrap());
+        }
+        assert!(!needs_start("UnitFileState=enabled\nActiveState=active").unwrap());
+        for state in ["disabled", "masked", "not-found"] {
+            assert!(needs_start(&format!("UnitFileState={state}\nActiveState=inactive")).is_err());
+        }
+        assert!(needs_start("UnitFileState=enabled\nActiveState=failed").is_err());
+        assert!(needs_start("").is_err());
+    }
 }

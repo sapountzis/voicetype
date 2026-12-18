@@ -4,7 +4,7 @@ Voice Type ships one desktop application with an internal speech service. Instal
 
 ## Local access and privacy
 
-**Settings → Local apps** makes one profile discoverable to other applications running as your Linux user. A standard installation enables this after successful setup when a user manager is available and the registration is free. Portable and source installations require explicit opt-in. The desktop can still dictate privately with sharing off. Quitting the tray leaves the service available. Turn off Local apps to withdraw discovery.
+The desktop and other applications running as your Linux user share one socket-activated service. Standard setup registers a free profile. Portable and source installations and profiles that opted out require explicit consent. Quitting the tray leaves the service available. Running `voicetype sharing off` stops dictation for the desktop and other clients. See the [single backend decision](single-backend.md).
 
 A client supplies its own audio. The public API has no microphone, clipboard, paste, vocabulary management or History browsing operations. The desktop uses a separate per-profile management socket for administration. Neither endpoint opens a network port. Unrestricted programs running as your user share access to that user's files and sockets. Keep the runtime directory and data files outside untrusted sandbox mounts. A shell with ordinary host access retains those permissions.
 
@@ -65,7 +65,8 @@ Build both binaries with `./setup --yes --build-only`. Provision the model files
 | `./cargo.sh test --locked` | Controller delivery and cancellation, segmentation across chunk sizes, queue pressure, long captures, History migration, replay, model idle time, worker crash and fallback. Supervisor tests use a substitute worker. |
 | `./tests/profiles.sh` | Registration, explicit switch, rollback and removal against a simulated user manager. Checks generated units with systemd-analyze when available. |
 | `target/grpc-env/bin/python -B tests/contract.py` | Real systemd-socket-activate, independently generated bindings, compatibility fixtures, readiness watch, concurrent clients, malformed frames, lost replies, deletion, restart and worker socket inspection. |
-| `./tests/desktop.sh` | Xvfb, fixture microphone, private PipeWire, editor and terminal paste, cues, cancellation, shortcut settings, another app writing History, restart and Retry. Install the dependencies listed in the script. The other-app check requires the Python environment. |
+| `./tests/desktop.sh --offline` | A registered desktop without a user manager stays in setup and leaves the engine alone. |
+| `./tests/desktop.sh` | Recovery of a stopped enabled socket, Xvfb, fixture microphone, private PipeWire, editor and terminal paste, cues, cancellation, shortcut settings, another app writing History, restart and Retry. Install the dependencies listed in the script. The other-app check requires the Python environment. |
 | `./tests/desktop.sh --welcome` | First launch, setup with existing model files, a real paste into the practice field and creation of the login launcher in a temporary home. |
 | [Package checks](installation.md#local-release-checks) | Debian and portable contents, checksums, installation, upgrade refusal with the desktop lock and data preservation. |
 
