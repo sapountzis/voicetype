@@ -3,12 +3,12 @@ import os
 from pathlib import Path
 import wave
 
-from contract import FIXTURE, TranscriptionStub, grpc, transcribe, v1
+from contract import FIXTURE, TranscriptionStub, grpc, transcribe, v2
 
-path = Path(os.environ["XDG_RUNTIME_DIR"]) / "voicetype/transcription-v1.sock"
+path = Path(os.environ["XDG_RUNTIME_DIR"]) / "voicetype/transcription-v2.sock"
 with grpc.insecure_channel(f"unix:{path}", options=[("grpc.default_authority", "localhost")]) as channel:
     with wave.open(str(FIXTURE)) as wav:
         wav.setpos(wav.getnframes() // 2)
         result = transcribe(TranscriptionStub(channel), wav, save=True)
-        assert result.state == v1.COMMITTED
+        assert result.history == v2.QUEUED
         assert "fellow americans" not in result.text.lower()

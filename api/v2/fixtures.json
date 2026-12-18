@@ -1,31 +1,26 @@
 [
   {
     "type": "Capabilities",
-    "wire": "08011210000102030405060708090a0b0c0d0e0f1801200128013080a305388032408080979305",
+    "wire": "08021210000102030405060708090a0b0c0d0e0f180120012801388032408080979305",
     "fields": {
-      "major": 1,
+      "major": 2,
       "profile": "AAECAwQFBgcICQoLDA0ODw==",
       "ready": true,
       "format": "PCM_S16LE_MONO_16000",
       "streaming": true,
-      "recoverySeconds": "86400",
       "maxChunkBytes": 6400,
       "maxSamples": 1382400000
     }
   },
   {
     "type": "Input",
-    "wire": "0a430801123b0a10000102030405060708090a0b0c0d0e0f1220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f1880d095ffbc3118012001",
+    "wire": "0a1808021210000102030405060708090a0b0c0d0e0f18012001",
     "fields": {
       "open": {
-        "major": 1,
-        "recording": {
-          "profile": "AAECAwQFBgcICQoLDA0ODw==",
-          "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
-          "startedMs": "1700000000000"
-        },
+        "major": 2,
         "format": "PCM_S16LE_MONO_16000",
-        "saveHistory": true
+        "saveHistory": true,
+        "profile": "AAECAwQFBgcICQoLDA0ODw=="
       }
     }
   },
@@ -44,13 +39,6 @@
     "wire": "188204",
     "fields": {
       "finish": 514
-    }
-  },
-  {
-    "type": "Input",
-    "wire": "2200",
-    "fields": {
-      "cancel": {}
     }
   },
   {
@@ -79,11 +67,11 @@
   },
   {
     "type": "Event",
-    "wire": "220a0803120648656c6c6f2e",
+    "wire": "220a0a0648656c6c6f2e1001",
     "fields": {
       "result": {
-        "state": "COMMITTED",
-        "text": "Hello."
+        "text": "Hello.",
+        "history": "QUEUED"
       }
     }
   }

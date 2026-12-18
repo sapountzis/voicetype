@@ -6,14 +6,12 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, error, info, info_span};
 
-const SERVER_STOPPED: &str = "Speech unavailable · retry in tray";
+const SERVER_STOPPED: &str = "Speech unavailable";
 const NOTHING_HEARD: &str = "Nothing heard";
 const MIC_UNAVAILABLE: &str = "Microphone unavailable";
-const MIC_STOPPED: &str = "Microphone stopped · retry in tray";
-const TRANSCRIPTION_FAILED: &str = "Transcription failed · retry in tray";
-const PASTE_FAILED: &str = "Couldn't paste · text in History";
-const NOTHING_TO_RETRY: &str = "Nothing to retry";
-const COPIED: &str = "Copied";
+const MIC_STOPPED: &str = "Microphone stopped";
+const TRANSCRIPTION_FAILED: &str = "Transcription failed";
+const PASTE_FAILED: &str = "Couldn't paste";
 
 impl Failure {
     fn message(self) -> &'static str {
@@ -27,7 +25,6 @@ impl Failure {
 
 pub struct Deps {
     pub microphone: Arc<dyn AudioSource>,
-    pub last_recording: Arc<dyn AudioSource>,
     pub speech: Arc<dyn SpeechService>,
     pub output: Arc<dyn TextOutput>,
 }
@@ -46,8 +43,7 @@ struct Running {
     /// Dropping it stops the source. Taken when recording stops.
     guard: Option<Box<dyn Send>>,
     cancel: CancellationToken,
-    /// Where to paste. None for a retry, which copies.
-    target: Option<Target>,
+    target: Target,
 }
 
 pub struct Controller {
@@ -92,7 +88,7 @@ impl Controller {
                 info!(event = "command.ignored", session, ?before, command = name, source, reason = "stale_result");
                 continue;
             }
-            let span = if before == Phase::Idle && matches!(command, Command::Toggle | Command::Retry(_)) {
+            let span = if before == Phase::Idle && matches!(command, Command::Toggle) {
                 self.last_id += 1;
                 info_span!("dictation", session = self.last_id)
             } else {
@@ -121,27 +117,17 @@ impl Controller {
                 }
                 Some(phase)
             }
-            (Idle, cmd @ (Toggle | Retry(_))) => {
-                let retry = matches!(cmd, Retry(_));
+            (Idle, Toggle) => {
                 let started = Instant::now();
                 info!(event = "dictation.started", source);
-                let (target, recording, phase) = if retry {
-                    (None, self.deps.last_recording.start(), Transcribing)
-                } else {
-                    let target = self.deps.output.capture_target().await;
-                    (Some(target), self.deps.microphone.start(), Recording)
-                };
+                let target = self.deps.output.capture_target().await;
+                let recording = self.deps.microphone.start();
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 match recording {
                     Ok(recording) => {
-                        info!(event = "audio.ready", elapsed_ms, retry);
+                        info!(event = "audio.ready", elapsed_ms);
                         self.start_session(recording, target, started);
-                        Some(phase)
-                    }
-                    Err(e) if retry => {
-                        info!(event = "dictation.finished", outcome = "retry_unavailable", elapsed_ms, reason = %crate::diagnostics::reason(&e));
-                        self.notify(Notice::Info(NOTHING_TO_RETRY.into()));
-                        Some(Idle)
+                        Some(Recording)
                     }
                     Err(e) => {
                         error!(event = "dictation.finished", outcome = "microphone_unavailable", elapsed_ms, reason = %crate::diagnostics::reason(&e));
@@ -163,8 +149,8 @@ impl Controller {
             }
             (Recording | Transcribing, Transcribed { result, .. }) => {
                 if let Some(s) = self.stop_session() {
-                    let (outcome, history_saved) = self.finish(result, s.target).await;
-                    info!(event = "dictation.finished", outcome, history_saved, elapsed_ms = s.started.elapsed().as_millis() as u64);
+                    let outcome = self.finish(result, s.target).await;
+                    info!(event = "dictation.finished", outcome, elapsed_ms = s.started.elapsed().as_millis() as u64);
                 }
                 Some(Idle)
             }
@@ -173,34 +159,28 @@ impl Controller {
     }
 
     #[tracing::instrument(name = "delivery", skip_all)]
-    async fn finish(&mut self, result: Result<Dictation, Failure>, target: Option<Target>) -> (&'static str, bool) {
+    async fn finish(&mut self, result: Result<Dictation, Failure>, target: Target) -> &'static str {
         let dictation = match result {
             Err(failure) => {
                 self.notify(Notice::Error(failure.message().into()));
-                return ("failed", false);
+                return "failed";
             }
             Ok(d) if d.text.trim().is_empty() => {
                 self.notify(Notice::Info(NOTHING_HEARD.into()));
-                return ("nothing_heard", false);
+                return "nothing_heard";
             }
             Ok(d) => d,
         };
-        let output = &self.deps.output;
-        let (result, success) = match &target {
-            Some(target) => (output.deliver(&dictation.text, target).await, Notice::Done),
-            None => (output.copy(&dictation.text).await, Notice::Info(COPIED.into())),
-        };
-        let outcome = if result.is_ok() {
-            self.notify(success);
-            if target.is_some() { "delivered" } else { "copied" }
+        if self.deps.output.deliver(&dictation.text, &target).await.is_ok() {
+            self.notify(Notice::Done);
+            "delivered"
         } else {
             self.notify(Notice::Warn(PASTE_FAILED.into()));
-            if target.is_some() { "paste_failed" } else { "copy_failed" }
-        };
-        (outcome, true)
+            "paste_failed"
+        }
     }
 
-    fn start_session(&mut self, recording: Recording, target: Option<Target>, started: Instant) {
+    fn start_session(&mut self, recording: Recording, target: Target, started: Instant) {
         let cancel = CancellationToken::new();
         let speech = self.deps.speech.clone();
         let voice = self.voice_tx.clone();

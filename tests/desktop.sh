@@ -35,9 +35,10 @@ EOF
   cat >"$D/asound.conf" <<EOF
 pcm.!default { type asym; capture.pcm "mic"; playback.pcm "speaker" }
 pcm.mic { type plug; slave { pcm "micfile"; format FLOAT_LE; rate 16000; channels 1 } }
-pcm.micfile { type file; slave.pcm "nul"; file "/dev/null"; infile "$D/mic.raw"; format "raw" }
+pcm.micfile { type file; slave.pcm "clock"; file "/dev/null"; infile "$D/mic.raw"; format "raw" }
 pcm.speaker { type pipewire }
-pcm.nul { type null }
+# Use the private sink monitor as a real-time clock for the fixture.
+pcm.clock { type pipewire capture_node "speaker" }
 EOF
   mkdir -p "$D/xdg/config/gtk-3.0"   # the editor and terminal stay silent, so only the app is recorded
   printf '[Settings]\ngtk-enable-event-sounds=0\ngtk-error-bell=0\n' >"$D/xdg/config/gtk-3.0/settings.ini"
@@ -94,7 +95,7 @@ if [ "$WELCOME" = --offline ]; then exit 1; fi
 case "$*" in
   *" show "*) printf 'UnitFileState=enabled\nActiveState=inactive\n' ;;
   *" start voicetype.socket"|*" enable --now voicetype.socket")
-    sock=$XDG_RUNTIME_DIR/voicetype/transcription-v1.sock
+    sock=$XDG_RUNTIME_DIR/voicetype/transcription-v2.sock
     rm -f "$sock"
     systemd-socket-activate -E HOME -E XDG_RUNTIME_DIR -E XDG_CONFIG_HOME -l "$sock" \
       "$ROOT/target/release/voicetyped" --activated "$ROOT" </dev/null >>"$D/service.log" 2>&1 &
@@ -143,7 +144,7 @@ if [ "$WELCOME" = --welcome ]; then
   xdotool key Return
   wait_for 'event="desktop.initialized"' || exit 1
   sleep 1
-  xdotool key ctrl+space; sleep 2; xdotool key ctrl+space
+  xdotool key ctrl+space; sleep 6; xdotool key ctrl+space
   wait_for 'event="paste.completed"' 120 || exit 1
   printf sentinel | xclip -selection clipboard
   xdotool key ctrl+a ctrl+c
@@ -170,7 +171,7 @@ if pgrep -P "$(cat "$D/service.pid")" -x llama-server; then
 fi
 
 timeout 10 xdotool search --onlyvisible --sync --class xed windowactivate --sync; sleep 0.5
-xdotool key ctrl+space; sleep 2; shot 1-recording
+xdotool key ctrl+space; sleep 6; shot 1-recording
 size=$(xwininfo -name "voicetype indicator" | awk '/Width:/{w=$2} /Height:/{h=$2} END{print w "x" h}')
 if [ "$size" = 400x64 ]; then echo "ok    pill window is 400x64"; else echo "FAIL  pill window is $size"; failed=1; fi
 xdotool keydown ctrl+space; sleep 0.3; xdotool keyup ctrl+space
@@ -198,7 +199,7 @@ check "Esc cancels" 'before=Recording command="Cancel" after=Idle'
 sleep 2
 gnome-terminal --app-id local.voicetype.test -- tee "$D/terminal.txt" >/dev/null 2>&1 &
 timeout 10 xdotool search --onlyvisible --sync --class gnome-terminal windowactivate --sync; sleep 0.5
-xdotool key ctrl+space; sleep 2; xdotool key ctrl+space
+xdotool key ctrl+space; sleep 6; xdotool key ctrl+space
 wait_for 'event="paste.completed" shortcut=CtrlShiftV' || exit 1
 sleep 1; shot 3-terminal
 check "terminal paste with Ctrl+Shift+V" 'session=3}.*event="paste.completed" shortcut=CtrlShiftV '
@@ -214,13 +215,11 @@ if [ "$(count 'event="app.reactivated"')" -eq 1 ] && [ "$(pgrep -P $$ -cx voicet
 W=$(xdotool search --name '^voicetype$' | tail -1)
 MID=$(( $(xdotool getwindowgeometry --shell "$W" | awk -F= '/^WIDTH=/{print $2}') / 2 ))
 if [ -x "$SOURCE/target/grpc-env/bin/python" ]; then
-  # An external completion cannot steal the selected transcript, clipboard
-  # or Retry. Distinguish it by using only the second half of the fixture.
+  # An external completion cannot steal the selected transcript or clipboard. Distinguish it by using only the second half of the fixture.
   printf sentinel | xclip -selection clipboard
-  before=$(sha256sum "$ROOT/state/last.wav")
   "$SOURCE/target/grpc-env/bin/python" -B "$SOURCE/tests/other_app.py" || failed=1
-  if [ "$(xclip -selection clipboard -o)" = sentinel ] && [ "$(sha256sum "$ROOT/state/last.wav")" = "$before" ]; then
-    echo "ok    another app leaves clipboard and Retry alone"
+  if [ "$(xclip -selection clipboard -o)" = sentinel ] && [ ! -e "$ROOT/state/last.wav" ]; then
+    echo "ok    another app leaves clipboard alone without creating audio files"
   else echo "FAIL  external side effect"; failed=1; fi
   xdotool windowactivate --sync "$W" key ctrl+c
   for _ in {1..50}; do
@@ -233,16 +232,14 @@ if [ -x "$SOURCE/target/grpc-env/bin/python" ]; then
   shot 4-other-app
 fi
 
-# Terminate only the test service. Retry must reconnect and copy without paste.
+# Terminate only the test service. The observer must reconnect without replay.
 service_pid=$(cat "$D/service.pid")
 kill -TERM "$service_pid" || exit 1
 for _ in {1..80}; do [ ! -e "/proc/$service_pid/exe" ] && break; sleep .1; done
-printf sentinel | xclip -selection clipboard
-xdotool mousemove --window "$W" $((2 * MID - 72)) 32 click 1
-wait_for 'outcome="copied"' 120 || exit 1
-if xclip -selection clipboard -o | grep -qi 'fellow Americans' && [ "$(count 'event="paste.completed"')" -eq 2 ]; then
-  echo "ok    Retry desktop reconnects and copies without paste"
-else echo "FAIL  Retry desktop"; failed=1; fi
+for _ in {1..120}; do [ "$(cat "$D/service.pid")" != "$service_pid" ] && break; sleep .1; done
+if [ "$(cat "$D/service.pid")" != "$service_pid" ] && [ "$(count 'event="paste.completed"')" -eq 2 ]; then
+  echo "ok    reconnect without replay"
+else echo "FAIL  service reconnection"; failed=1; fi
 xdotool windowactivate --sync "$W" mousemove --window "$W" $((MID + 47)) 32 click 1; sleep 0.5   # Settings tab
 toggles=$(count 'command="Toggle"')
 xdotool mousemove --window "$W" "$MID" 130 click 1; sleep 0.5                                    # hotkey field
@@ -271,7 +268,7 @@ if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
   kill -TERM "$SERVER_PID"
 else echo "FAIL  independent service missing"; failed=1; fi
 kill $RECORDER; wait $RECORDER
-# Only live desktop captures play cues. Neither another client nor Retry plays one.
+# Only live desktop captures play cues.
 if python3 -I - "$D/speaker.wav" "$before_cancel" "$before_resume" <<'PY'; then echo "ok    start and stop sounds"; else echo "FAIL  start and stop sounds"; failed=1; fi
 import array, math, sys, wave
 w = wave.open(sys.argv[1]); a = array.array("h"); a.frombytes(w.readframes(w.getnframes()))

@@ -40,6 +40,7 @@ function servicePrompt(registered) {
     ? "Run voicetype doctor to check the service or voicetype sharing on to repair it."
     : "Close this window to leave dictation off. To replace another profile, run voicetype sharing switch.";
   action(registered ? "Retry" : "Enable speech service", () => practice(!registered));
+  button.focus();
 }
 
 async function practice(enable = false) {

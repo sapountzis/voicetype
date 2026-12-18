@@ -4,8 +4,8 @@ use super::ports::{FRAME_LEN, Frame};
 use super::segmenter::{Segmenter, Vad};
 use super::{fillers, transcript};
 
-pub struct Pipeline {
-    detector: Vad,
+pub struct Pipeline<'a> {
+    detector: Vad<'a>,
     segmenter: Segmenter,
     frame: Frame,
     used: usize,
@@ -17,8 +17,8 @@ pub enum Observation {
     Piece(Vec<f32>),
 }
 
-impl Pipeline {
-    pub fn new(detector: Vad) -> Self {
+impl<'a> Pipeline<'a> {
+    pub fn new(detector: Vad<'a>) -> Self {
         Self { detector, segmenter: Segmenter::new(), frame: [0.; FRAME_LEN], used: 0, samples: 0 }
     }
 

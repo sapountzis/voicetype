@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import secrets
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -22,11 +22,11 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target/release/voicetyped"
 FIXTURE = ROOT / "tests/fixtures/jfk.wav"
 tools = tempfile.TemporaryDirectory()
-for folder, name in [(ROOT / "api/v1", "transcription"), (ROOT / "api", "management")]:
+for folder, name in [(ROOT / "api/v2", "transcription"), (ROOT / "api", "management")]:
     assert protoc.main(["protoc", f"-I{folder}", f"--python_out={tools.name}",
                         f"--grpc_python_out={tools.name}", str(folder / f"{name}.proto")]) == 0
 sys.path[:0] = [tools.name, str(ROOT / "api")]
-import transcription_pb2 as v1
+import transcription_pb2 as v2
 from transcription_pb2_grpc import TranscriptionStub
 import management_pb2 as admin
 from management_pb2_grpc import ManagementStub
@@ -54,7 +54,7 @@ def error(code, operation):
 @contextmanager
 def activated(home):
     runtime = home / "run/voicetype"
-    public = runtime / "transcription-v1.sock"
+    public = runtime / "transcription-v2.sock"
     public.unlink(missing_ok=True)
     env = dict(HOME=str(home), XDG_RUNTIME_DIR=str(home / "run"), PATH="/usr/bin:/bin")
     proc = subprocess.Popen(["systemd-socket-activate", "-E", "HOME", "-E", "XDG_RUNTIME_DIR",
@@ -67,11 +67,11 @@ def activated(home):
         with grpc.insecure_channel(f"unix:{public}", options=[("grpc.default_authority", "localhost")]) as channel:
             stub = TranscriptionStub(channel)
             with ThreadPoolExecutor(4) as pool:
-                results = list(pool.map(lambda _: stub.GetCapabilities(v1.Empty(), timeout=6), range(4)))
+                results = list(pool.map(lambda _: stub.GetCapabilities(v2.Empty(), timeout=6), range(4)))
             assert all(c == results[0] for c in results)
             caps = results[0]
-            assert caps.ready and caps.major == 1 and caps.streaming and caps.recovery_seconds == 86400
-            assert caps.format == v1.PCM_S16LE_MONO_16000
+            assert caps.ready and caps.major == 2 and caps.streaming
+            assert caps.format == v2.PCM_S16LE_MONO_16000
             assert caps.max_samples >= 601 * 16_000 and caps.max_chunk_bytes >= 3200
             assert not list(runtime.glob("*/asr.sock")), "discovery started the model"
             path = next(runtime.glob("*/admin.sock"))
@@ -86,8 +86,8 @@ def activated(home):
 
 
 def test(home):
-    for fixture in json.loads((ROOT / "api/v1/fixtures.json").read_text()):
-        message = getattr(v1, fixture["type"])
+    for fixture in json.loads((ROOT / "api/v2/fixtures.json").read_text()):
+        message = getattr(v2, fixture["type"])
         expected = ParseDict(fixture["fields"], message())
         assert message.FromString(bytes.fromhex(fixture["wire"])) == expected
 
@@ -104,21 +104,18 @@ def test(home):
     with wave.open(str(FIXTURE)) as wav:
         pcm = wav.readframes(wav.getnframes())
 
-    def recording():
-        return v1.Recording(key=secrets.token_bytes(32), profile=profile.bytes, started_ms=time.time_ns()//1_000_000)
+    def start(major=2, identity=profile.bytes, desktop=False):
+        return v2.Input(open=v2.Open(major=major, profile=identity, desktop=desktop, format=v2.PCM_S16LE_MONO_16000, save_history=True))
 
-    def start(key, major=1):
-        return v1.Input(open=v1.Open(major=major, recording=key, format=v1.PCM_S16LE_MONO_16000, save_history=True))
-
-    def frames(key, raw):
-        yield start(key)
+    def frames(raw, desktop=False):
+        yield start(desktop=desktop)
         for i in range(0,len(raw),3200):
-            yield v1.Input(audio=v1.Audio(offset=i//2, pcm=raw[i:i+3200]))
-        yield v1.Input(finish=len(raw)//2)
+            yield v2.Input(audio=v2.Audio(offset=i//2, pcm=raw[i:i+3200]))
+        yield v2.Input(finish=len(raw)//2)
 
     with activated(home) as (stub, manager, caps, process):
         assert caps.profile == profile.bytes
-        watch = stub.WatchCapabilities(v1.Empty(), timeout=12)
+        watch = stub.WatchCapabilities(v2.Empty(), timeout=12)
         assert next(watch) == caps
         models = home / "inference/models"
         hidden = models.rename(home / "inference/paused")
@@ -126,61 +123,61 @@ def test(home):
         hidden.rename(models)
         assert next(watch) == caps
         watch.cancel()
-        assert stub.Resolve(recording(),timeout=2).state == v1.UNKNOWN
-        error(grpc.StatusCode.UNIMPLEMENTED,lambda:list(stub.Transcribe(iter([start(recording(),2)]),timeout=3)))
-        for bad in (v1.Audio(pcm=b"x"),v1.Audio(offset=1,pcm=b"xx"),v1.Audio(pcm=bytes(6402))):
+        error(grpc.StatusCode.UNIMPLEMENTED,lambda:list(stub.Transcribe(iter([start(1)]),timeout=3)))
+        error(grpc.StatusCode.FAILED_PRECONDITION,lambda:list(stub.Transcribe(iter([start(identity=b"wrong")]),timeout=3)))
+        for bad in (v2.Audio(pcm=b"x"),v2.Audio(offset=1,pcm=b"xx"),v2.Audio(pcm=bytes(6402))):
             error(grpc.StatusCode.INVALID_ARGUMENT, lambda:list(stub.Transcribe(
-                iter([start(recording()),v1.Input(audio=bad)]),timeout=3)))
-        key = recording()
+                iter([start(),v2.Input(audio=bad)]),timeout=3)))
         gate = threading.Event()
 
-        def hold():
-            yield start(key)
-            gate.wait(5)
+        def hold(desktop):
+            yield start(desktop=desktop)
+            gate.wait(10)
 
-        stream = stub.Transcribe(hold(),timeout=10)
-        assert next(stream).phase == v1.STARTING
+        streams = [stub.Transcribe(hold(i == 0),timeout=12) for i in range(4)]
+        assert all(next(s).phase == v2.STARTING for s in streams)
+        error(grpc.StatusCode.RESOURCE_EXHAUSTED,lambda:list(stub.Transcribe(iter([start()]),timeout=3)))
         error(grpc.StatusCode.FAILED_PRECONDITION,lambda:manager.Restart(admin.Empty(),timeout=2))
         error(grpc.StatusCode.FAILED_PRECONDITION,lambda:manager.Drain(admin.Empty(),timeout=2))
-        assert stub.Cancel(key,timeout=2).state == v1.CANCELLED
+        for stream in streams:
+            stream.cancel()
         gate.set()
-        assert list(stream)[-1].result.state == v1.CANCELLED
-        assert not list(home.glob("run/voicetype/*/asr.sock"))
-        print("Activation race, permissions, capability isolation, malformed input, busy and cancel passed")
+        wait(lambda: not manager.Status(admin.Empty(),timeout=3).busy)
+        print("Activation, permissions, malformed input, admission and cancellation passed")
 
         manager.WriteVocabulary(admin.Vocabulary(content="Americans"),timeout=3)
         assert manager.ReadVocabulary(admin.Empty(),timeout=3).content == "Americans"
-        key = recording()
-        interrupted = list(frames(key,pcm))[:3]
+        interrupted = list(frames(pcm))[:3]
         error(grpc.StatusCode.CANCELLED,lambda:list(stub.Transcribe(iter(interrupted),timeout=10)))
-        assert stub.Resolve(key,timeout=2).state == v1.INCOMPLETE
-        events = stub.Transcribe(frames(key,pcm),timeout=180)
-        for event in events:
-            if event.phase == v1.FINISHING:
-                events.cancel()
+        stream=stub.Transcribe(frames(pcm),timeout=180)
+        for event in stream:
+            if event.phase == v2.FINISHING:
+                stream.cancel()
                 break
-        else:
-            raise AssertionError("Missing finish acknowledgement")
-        wait(lambda:stub.Resolve(key,timeout=2).state == v1.COMMITTED,180)
-        result = stub.Resolve(key,timeout=2)
-        assert "fellow americans" in result.text.lower()
-        error(grpc.StatusCode.ALREADY_EXISTS,lambda:list(stub.Transcribe(frames(key,pcm),timeout=5)))
-        assert len(manager.List(admin.Page(),timeout=3).entries)==1
+        wait(lambda: not manager.Status(admin.Empty(),timeout=3).busy)
+        assert not manager.List(admin.Page(),timeout=4).entries
 
-        def unsaved(_):
-            with wave.open(str(FIXTURE)) as wav:
-                return transcribe(stub,wav)
+        def recognize(desktop):
+            events=list(stub.Transcribe(frames(pcm,desktop),timeout=180))
+            assert sum(e.HasField("result") for e in events)==1
+            result=events[-1].result
+            assert result.history==v2.QUEUED and "fellow americans" in result.text.lower()
 
-        with ThreadPoolExecutor(2) as pool:
-            assert all(r == result for r in pool.map(unsaved,range(2)))
-        assert len(manager.List(admin.Page(),timeout=3).entries)==1
-        quiet = recording()
-        silence = bytes(601 * 32000)
-        observations = list(stub.Transcribe(frames(quiet,silence),timeout=90))
-        assert observations[-1].result.state == v1.NO_SPEECH
-        progress = [e.speech.samples for e in observations if e.HasField("speech")]
-        assert all(0 < b - a <= 16000 for a, b in zip([0] + progress, progress + [601 * 16000 + 1]))
-        print("Disconnect, commit recovery, simultaneous consumers and no-speech passed")
+        with wave.open(str(FIXTURE)) as wav:
+            assert transcribe(stub,wav).history==v2.SKIPPED
+        with sqlite3.connect(home / "state/history.db") as db:
+            db.execute("BEGIN EXCLUSIVE")
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(recognize,[True,False]))
+            assert manager.Status(admin.Empty(),timeout=3).pending==2
+        entries=manager.List(admin.Page(),timeout=4).entries
+        assert sorted(e.desktop for e in entries)==[False,True]
+        silence=bytes(601*32000)
+        observations=list(stub.Transcribe(frames(silence),timeout=90))
+        assert observations[-1].HasField("result") and not observations[-1].result.text
+        progress=[e.speech.samples for e in observations if e.HasField("speech")]
+        assert all(0 < b-a <= 16000 for a,b in zip([0]+progress,progress+[601*16000+1]))
+        print("Concurrent delivery under SQLite lock, no speech and progress passed")
         workers = [int(pid) for file in Path(f"/proc/{process.pid}/task").glob("*/children")
                    for pid in file.read_text().split()]
         assert len(workers) == 1
@@ -194,15 +191,18 @@ def test(home):
         process.wait(timeout=5)
         wait(lambda: not worker.exists() or (worker / "stat").read_text().split()[2] == "Z")
 
-    with activated(home) as (stub, manager, _, _):
-        assert stub.Resolve(key,timeout=3) == result
-        assert stub.Resolve(quiet,timeout=3).state == v1.NO_SPEECH
-        entries = manager.List(admin.Page(),timeout=3).entries
-        assert len(entries)==1 and not entries[0].desktop
-        manager.Delete(admin.EntryId(id=entries[0].id),timeout=3)
-        assert stub.Resolve(key,timeout=3).state == v1.DELETED
-        error(grpc.StatusCode.ALREADY_EXISTS,lambda:list(stub.Transcribe(frames(key,pcm),timeout=5)))
-        print("Restart, deletion and replay rejection passed")
+    with activated(home) as (stub, manager, _, process):
+        entries = manager.List(admin.Page(),timeout=4).entries
+        assert len(entries)==2
+        manager.Delete(admin.EntryId(id=entries[0].id),timeout=4)
+        assert list(manager.List(admin.Page(),timeout=4).entries)==[entries[1]]
+        gate.clear()
+        active=stub.Transcribe(hold(False),timeout=10)
+        assert next(active).phase==v2.STARTING
+        process.terminate()
+        assert process.wait(timeout=8)==0
+        gate.set()
+        print("Restart, deletion and shutdown during capture passed")
 
 
 if __name__ == "__main__":

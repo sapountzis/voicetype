@@ -57,10 +57,6 @@ impl<R: Runtime> TextOutput for Paste<R> {
         tokio::task::spawn_blocking(move || span.in_scope(|| deliver(&app, &text, &target)))
             .await.inspect_err(|_| error!(event = "paste.failed", stage = "worker"))?
     }
-
-    async fn copy(&self, text: &str) -> anyhow::Result<()> {
-        Ok(self.app.clipboard().write_text(text).inspect_err(|_| error!(event = "copy.failed"))?)
-    }
 }
 
 enum Saved {

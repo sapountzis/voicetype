@@ -49,6 +49,13 @@ The installer needs Bash, curl, coreutils, tar, gzip and flock, plus the same sh
 
 ## Updates
 
+The v2 speech service requires matching client updates. Existing History
+survives the upgrade. The service removes obsolete recovery receipts when it
+opens the database. Voice Type no longer records a retry file. An older
+installation may have left `last.wav` in `state/` or
+`~/.local/state/voicetype/`. You can remove this audio file if you no longer
+need it. Interrupted dictations cannot be resumed.
+
 Finish current dictations and quit Voice Type from the tray. The user installer and source setup check for a running desktop and drain the existing service before replacement. If an update is deferred, finish the active work and retry.
 
 For manual archive replacement or a Debian package upgrade, first check `voicetype sharing`. If registered, stop the listener with `systemctl --user stop voicetype.socket` after finishing all dictations. Run `voicetype --drain` to stop any remaining legacy daemon. Update the package and launch the desktop to restart an enabled listener. Run `voicetype doctor --probe` to verify it. Each user manages their own registration.
@@ -80,7 +87,7 @@ JSON goes to stdout. Exit zero means the command succeeded. A dry run may succee
 | Speech recognition stops | Finish active dictations and choose **Restart model** in the tray. If GPU startup keeps failing, quit the app, run `voicetype setup --backend cpu` and relaunch. |
 | Speech service unavailable | Run `voicetype doctor`. In your user session, check `systemctl --user status voicetype.socket`. To restore a missing listener, run `voicetype sharing on`. |
 | Voice Type uses the wrong microphone or hears nothing | Choose the default input in your system sound settings. Check the input meter and mute switch, then try another dictation. |
-| Text did not appear at the cursor | Open **History**, select the dictation and choose **Copy**. If transcription failed, try **Retry desktop** in the tray. |
+| Text did not appear at the cursor | Open **History**, select the dictation and choose **Copy**. If the entry is missing, dictate again. |
 
 For a portable copy or source checkout, replace `voicetype` with `./run.sh` in the commands above.
 
@@ -103,7 +110,7 @@ Find the `dictation.finished` event near the time of the problem. Use its `run` 
 grep -hE 'run=1797000000000-12345 .*session=3([^0-9]|$)' state/logs/desktop/voicetype.*.log
 ```
 
-Check `outcome`, `history_saved` and any failure stage. A successful paste means Voice Type sent the shortcut. The destination app does not confirm that it accepted the text.
+Check `outcome`, `history.submission` and any failure stage. Queued entries appear after a successful database write. A successful paste means Voice Type sent the shortcut. The destination app does not confirm that it accepted the text.
 
 For desktop debug events, quit from the tray and launch with `VOICETYPE_LOG=debug ./run.sh` or `VOICETYPE_LOG=debug voicetype`. Launch normally again to return to the default level. If Voice Type cannot open its log directory, diagnostics go to the terminal.
 

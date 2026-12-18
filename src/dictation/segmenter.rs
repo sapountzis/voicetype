@@ -9,7 +9,7 @@ use ort::value::Tensor;
 use super::ports::{FRAME_LEN, Frame, SAMPLE_RATE};
 
 /// Speech probability for one frame.
-pub type Vad = Box<dyn FnMut(&Frame) -> anyhow::Result<f32> + Send>;
+pub type Vad<'a> = Box<dyn FnMut(&Frame) -> anyhow::Result<f32> + Send + 'a>;
 
 const FRAME_MS: usize = 32;
 const MAYBE: f32 = 0.15; // a frame this likely to be speech starts keeping audio
@@ -96,14 +96,21 @@ fn samples(piece: &[(Frame, f32)]) -> Vec<f32> {
 
 /// Loads ONNX Runtime once. Each frame goes in with the last 64 samples of the one before, as the model
 /// expects; without them its probabilities are much weaker on quiet speech.
-pub fn detector(onnxruntime: &Path, model: &Path) -> anyhow::Result<Vad> {
-    const CONTEXT: usize = 64;
+pub fn detector(onnxruntime: &Path, model: &Path) -> anyhow::Result<Vad<'static>> {
+    Ok(session_detector(Box::new(load_session(onnxruntime, model)?)))
+}
+
+pub(crate) fn load_session(onnxruntime: &Path, model: &Path) -> anyhow::Result<Session> {
     static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     anyhow::ensure!(*INIT.get_or_init(|| ort::init_from(onnxruntime.display()).commit().is_ok()), "Cannot initialize detector");
-    let mut session = Session::builder()?.with_intra_threads(1)?.commit_from_file(model)?;
+    Ok(Session::builder()?.with_intra_threads(1)?.commit_from_file(model)?)
+}
+
+pub(crate) fn session_detector<'a>(mut session: impl std::ops::DerefMut<Target = Session> + Send + 'a) -> Vad<'a> {
+    const CONTEXT: usize = 64;
     let mut state = vec![0f32; 2 * 128];
     let mut input = vec![0f32; CONTEXT + FRAME_LEN];
-    Ok(Box::new(move |frame: &Frame| {
+    Box::new(move |frame: &Frame| {
         input.copy_within(FRAME_LEN.., 0); // the previous frame's last 64 samples
         input[CONTEXT..].copy_from_slice(frame);
         let outputs = session.run(ort::inputs![
@@ -113,7 +120,7 @@ pub fn detector(onnxruntime: &Path, model: &Path) -> anyhow::Result<Vad> {
         ])?;
         state = outputs["stateN"].try_extract_tensor::<f32>()?.1.to_vec();
         Ok(outputs["output"].try_extract_tensor::<f32>()?.1[0])
-    }))
+    })
 }
 
 /// Loudness of a frame for the level meter, 0 to 1.

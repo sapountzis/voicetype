@@ -54,7 +54,7 @@ Extract the [x86-64](https://github.com/sapountzis/voicetype/releases/latest/dow
 
 Press <kbd>Ctrl</kbd> + <kbd>Space</kbd> in a text field and speak after the tone. Press the shortcut again to paste the transcript, or <kbd>Esc</kbd> to cancel.
 
-Choose **Open voicetype** in the system tray to see **History** and copy a previous transcript. **Retry desktop** transcribes your last microphone recording again and copies the result to the clipboard.
+Choose **Open voicetype** in the system tray to see **History** and copy a previous transcript. Saving happens in the background. If a recording is interrupted, start a new one.
 
 Voice Type uses one [local speech service](docs/service.md) per Linux user. Dictation requires a systemd user session. Apps on your account can transcribe audio offline and save results as **Other app** in History. They leave the clipboard, paste target and desktop recording alone.
 
@@ -71,7 +71,7 @@ Open **Settings** to change the shortcut, edit your vocabulary or start Voice Ty
 
 ## Privacy
 
-Voice Type processes audio locally. It stores transcripts in SQLite and keeps the last recording in `last.wav` for retries. Deleting a transcript leaves the recording intact.
+Voice Type processes audio locally. It keeps live audio in memory and queues completed transcripts for SQLite History. Pending entries can be lost on a crash or storage failure. See [storage and upgrades](docs/installation.md#updates).
 
 Voice Type uses the clipboard to paste text. Clipboard managers and destination apps may retain a copy.
 

@@ -27,5 +27,7 @@ fn run() -> Result<()> {
     let id = profile::registration_id(&paths)?.ok_or_else(|| anyhow::anyhow!("Profile not registered"))?;
     // SAFETY: sd-notify validated LISTEN_PID and set CLOEXEC. Transfer ownership once.
     let listener = unsafe { UnixListener::from_raw_fd(*fd) };
+    let (writer, _guard) = tracing_appender::non_blocking(std::io::stderr());
+    tracing_subscriber::fmt().with_writer(writer).with_ansi(false).with_max_level(tracing::Level::INFO).init();
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?.block_on(local::serve(paths, id, listener))
 }

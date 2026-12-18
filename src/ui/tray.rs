@@ -9,7 +9,6 @@ use crate::dictation::ports::Phase;
 
 pub enum Action {
     Open,
-    Retry,
     RestartServer,
     Quit,
 }
@@ -17,7 +16,6 @@ pub enum Action {
 pub struct Tray<R: Runtime> {
     icon: TrayIcon<R>,
     status: MenuItem<R>,
-    retry: MenuItem<R>,
 }
 
 fn status(phase: Phase) -> &'static str {
@@ -38,17 +36,18 @@ fn icon(phase: Phase) -> Image<'static> {
 }
 
 impl<R: Runtime> Tray<R> {
-    /// `files` is where the tray writes its icon files (state/tray/).
-    pub fn create(app: &AppHandle<R>, files: &Path, on_action: impl Fn(&AppHandle<R>, Action) + Send + Sync + 'static) -> tauri::Result<Self> {
+    pub fn create(
+        app: &AppHandle<R>,
+        files: &Path,
+        on_action: impl Fn(&AppHandle<R>, Action) + Send + Sync + 'static,
+    ) -> tauri::Result<Self> {
         let status = MenuItem::with_id(app, "status", status(Phase::Idle), false, None::<&str>)?;
-        let retry = MenuItem::with_id(app, "retry", "Retry desktop", true, None::<&str>)?;
         let menu = Menu::with_items(
             app,
             &[
                 &status,
                 &PredefinedMenuItem::separator(app)?,
                 &MenuItem::with_id(app, "open", "Open voicetype", true, None::<&str>)?,
-                &retry,
                 &MenuItem::with_id(app, "restart", "Restart model", true, None::<&str>)?,
                 &PredefinedMenuItem::separator(app)?,
                 &MenuItem::with_id(app, "quit", "Quit voicetype", true, None::<&str>)?,
@@ -61,7 +60,6 @@ impl<R: Runtime> Tray<R> {
             .on_menu_event(move |app, event| {
                 let action = match event.id.as_ref() {
                     "open" => Action::Open,
-                    "retry" => Action::Retry,
                     "restart" => Action::RestartServer,
                     "quit" => Action::Quit,
                     _ => return,
@@ -69,13 +67,12 @@ impl<R: Runtime> Tray<R> {
                 on_action(app, action);
             })
             .build(app)?;
-        Ok(Tray { icon, status, retry })
+        Ok(Tray { icon, status })
     }
 
     pub fn show(&self, phase: Phase) {
         let _ = self.icon.set_icon(Some(icon(phase)));
         let _ = self.status.set_text(status(phase));
-        let _ = self.retry.set_enabled(phase == Phase::Idle);
     }
 }
 

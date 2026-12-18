@@ -1,10 +1,12 @@
-use std::path::PathBuf;
-use std::sync::mpsc as std_mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc as std_mpsc,
+};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use tokio::sync::mpsc;
 
 use crate::dictation::ports::{AudioSource, FRAME_LEN, Frame, Recording, SAMPLE_RATE};
@@ -45,10 +47,6 @@ fn note(hz: f32, t: f32) -> f32 {
     gain * (std::f32::consts::TAU * hz * t).sin()
 }
 
-const SPEC: WavSpec = WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32, sample_format: SampleFormat::Float };
-
-type Writer = WavWriter<std::io::BufWriter<std::fs::File>>;
-
 /// Messages to the audio thread, from the cpal callbacks and the guard.
 enum Msg {
     Samples(Vec<f32>),
@@ -56,31 +54,31 @@ enum Msg {
     Stop,
 }
 
-/// Every recording is also written to `path`.
-pub struct Microphone {
-    pub path: PathBuf,
-}
+pub struct Microphone;
 
 impl AudioSource for Microphone {
     fn start(&self) -> anyhow::Result<Recording> {
-        let (msg_tx, msg_rx) = std_mpsc::channel();
-        let (frames_tx, frames_rx) = mpsc::unbounded_channel();
+        let (msg_tx, msg_rx) = std_mpsc::sync_channel(64);
+        let (frames_tx, frames_rx) = mpsc::channel(128);
         let (ready_tx, ready_rx) = std_mpsc::channel();
         let callbacks = msg_tx.clone();
-        let path = self.path.clone();
+        let overflow = Arc::new(AtomicBool::new(false));
         let span = tracing::Span::current();
         // The cpal stream can't move between threads, so it lives on this one.
         let thread = std::thread::Builder::new().name("audio".into()).spawn(move || {
             let _entered = span.enter();
-            let opened = open_stream(callbacks).and_then(|s| Ok((s, WavWriter::create(&path, SPEC)?)));
-            match opened {
-                Ok((stream, writer)) => {
+            match open_stream(callbacks, overflow.clone()) {
+                Ok(stream) => {
                     let _ = ready_tx.send(Ok(()));
-                    let writer = record(&msg_rx, &frames_tx, writer);
-                    drop(stream);
-                    if writer.finalize().is_err() {
-                        tracing::warn!(event = "recording.file_failed", stage = "finalize");
+                    if let Err(e) = record(&msg_rx, &frames_tx, &overflow) {
+                        tracing::warn!(
+                            event = "audio.capture_failed",
+                            device_error = e.is::<cpal::Error>(),
+                            callback_overflow = overflow.load(Ordering::Acquire)
+                        );
+                        let _ = frames_tx.try_send(Err(e));
                     }
+                    drop(stream);
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -92,17 +90,22 @@ impl AudioSource for Microphone {
     }
 }
 
-fn open_stream(tx: std_mpsc::Sender<Msg>) -> anyhow::Result<cpal::Stream> {
+fn open_stream(tx: std_mpsc::SyncSender<Msg>, overflow: Arc<AtomicBool>) -> anyhow::Result<cpal::Stream> {
     let device = cpal::default_host().default_input_device().ok_or(cpal::Error::from(cpal::ErrorKind::DeviceNotAvailable))?;
     let config = cpal::StreamConfig { channels: 1, sample_rate: SAMPLE_RATE, buffer_size: cpal::BufferSize::Default };
     let errors = tx.clone();
+    let failed = overflow.clone();
     let stream = device.build_input_stream::<f32, _, _>(
         config,
         move |data, _| {
-            let _ = tx.send(Msg::Samples(data.to_vec()));
+            if tx.try_send(Msg::Samples(data.to_vec())).is_err() {
+                overflow.store(true, Ordering::Release);
+            }
         },
         move |e| {
-            let _ = errors.send(Msg::Failed(e));
+            if errors.try_send(Msg::Failed(e)).is_err() {
+                failed.store(true, Ordering::Release);
+            }
         },
         None,
     )?;
@@ -110,9 +113,9 @@ fn open_stream(tx: std_mpsc::Sender<Msg>) -> anyhow::Result<cpal::Stream> {
     Ok(stream)
 }
 
-/// Dropping it stops the thread and waits for it, so the stream is closed and last.wav complete on return.
+/// Dropping it stops the thread and waits for it, so the device is released before the next capture.
 struct Guard {
-    stop: std_mpsc::Sender<Msg>,
+    stop: std_mpsc::SyncSender<Msg>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -125,36 +128,29 @@ impl Drop for Guard {
     }
 }
 
-fn record(rx: &std_mpsc::Receiver<Msg>, frames: &mpsc::UnboundedSender<anyhow::Result<Frame>>, mut writer: Writer) -> Writer {
+fn record(rx: &std_mpsc::Receiver<Msg>, frames: &mpsc::Sender<anyhow::Result<Frame>>, overflow: &AtomicBool) -> anyhow::Result<()> {
     let mut framer = Framer::default();
-    let mut write_failed = false;
-    let mut source_failed = false;
+    // Only this thread sends frames. Reserve the last slot for a terminal error.
+    let send = |frame| {
+        anyhow::ensure!(frames.capacity() > 1, "Microphone frame queue full");
+        frames.try_send(Ok(frame)).map_err(|_| anyhow::anyhow!("Recording ended"))
+    };
     while let Ok(msg) = rx.recv() {
+        anyhow::ensure!(!overflow.load(Ordering::Acquire), "Microphone callback queue full");
         match msg {
             Msg::Samples(samples) => {
-                for &s in &samples {
-                    if !write_failed && writer.write_sample(s).is_err() {
-                        tracing::warn!(event = "recording.file_failed", stage = "write");
-                        write_failed = true;
-                    }
-                }
-                if !source_failed {
-                    for f in framer.push(&samples) {
-                        let _ = frames.send(Ok(f));
-                    }
+                for frame in framer.push(&samples) {
+                    send(frame)?
                 }
             }
-            Msg::Failed(e) => {
-                source_failed = true;
-                let _ = frames.send(Err(anyhow::anyhow!(e)));
-            }
+            Msg::Failed(e) => return Err(e.into()),
             Msg::Stop => break,
         }
     }
-    if !source_failed && let Some(f) = framer.finish() {
-        let _ = frames.send(Ok(f));
+    if let Some(frame) = framer.finish() {
+        send(frame)?;
     }
-    writer
+    Ok(())
 }
 
 /// The last, partial frame is padded with silence.
@@ -181,44 +177,23 @@ impl Framer {
     }
 }
 
-pub struct LastRecording {
-    pub path: PathBuf,
-}
-
-impl AudioSource for LastRecording {
-    fn start(&self) -> anyhow::Result<Recording> {
-        let samples: Vec<f32> = WavReader::open(&self.path)?.samples::<f32>().collect::<Result<_, _>>()?;
-        let mut framer = Framer::default();
-        let (tx, rx) = mpsc::unbounded_channel();
-        for f in framer.push(&samples).into_iter().chain(framer.finish()) {
-            let _ = tx.send(Ok(f));
-        }
-        Ok(Recording { frames: rx, guard: Box::new(()) })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
-    fn collect(mut rx: mpsc::UnboundedReceiver<anyhow::Result<Frame>>) -> Vec<anyhow::Result<Frame>> {
-        let mut out = vec![];
-        while let Ok(f) = rx.try_recv() {
-            out.push(f);
-        }
-        out
-    }
-
-    fn run(msgs: Vec<Msg>, path: &Path) -> Vec<anyhow::Result<Frame>> {
+    fn run(msgs: Vec<Msg>) -> Vec<anyhow::Result<Frame>> {
         let (tx, rx) = std_mpsc::channel();
         for m in msgs {
             tx.send(m).unwrap();
         }
-        let (ftx, frx) = mpsc::unbounded_channel();
-        record(&rx, &ftx, WavWriter::create(path, SPEC).unwrap()).finalize().unwrap();
-        drop(ftx);
-        collect(frx)
+        let (ftx, mut frx) = mpsc::channel(16);
+        if let Err(e) = record(&rx, &ftx, &AtomicBool::new(false)) {
+            ftx.try_send(Err(e)).unwrap();
+        }
+        let mut out = vec![];
+        while let Ok(f) = frx.try_recv() {
+            out.push(f);
+        }
+        out
     }
 
     fn ramp(n: usize, from: usize) -> Vec<f32> {
@@ -227,9 +202,7 @@ mod tests {
 
     #[test]
     fn samples_are_cut_into_frames_and_the_last_one_is_padded() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("last.wav");
-        let frames = run(vec![Msg::Samples(ramp(700, 0)), Msg::Samples(ramp(400, 700)), Msg::Stop], &path);
+        let frames = run(vec![Msg::Samples(ramp(700, 0)), Msg::Samples(ramp(400, 700)), Msg::Stop]);
         let frames: Vec<Frame> = frames.into_iter().map(Result::unwrap).collect();
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[1][0], 512.0 / 10_000.0);
@@ -238,26 +211,15 @@ mod tests {
     }
 
     #[test]
-    fn last_recording_plays_back_the_same_frames() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("last.wav");
-        let recorded: Vec<Frame> =
-            run(vec![Msg::Samples(ramp(1500, 0)), Msg::Stop], &path).into_iter().map(Result::unwrap).collect();
-        let played = collect(LastRecording { path: path.clone() }.start().unwrap().frames);
-        let played: Vec<Frame> = played.into_iter().map(Result::unwrap).collect();
-        assert_eq!(played, recorded);
-    }
-
-    #[test]
-    fn a_device_error_becomes_an_error_item() {
-        let dir = tempfile::tempdir().unwrap();
-        let frames = run(vec![Msg::Samples(ramp(600, 0)), Msg::Failed(cpal::ErrorKind::DeviceNotAvailable.into()), Msg::Stop], &dir.path().join("a.wav"));
-        assert!(frames[0].is_ok());
+    fn overflow_reports_failure_instead_of_truncating() {
+        let frames = run(vec![Msg::Samples(ramp(FRAME_LEN * 20, 0)), Msg::Stop]);
         assert!(frames.last().unwrap().is_err());
     }
 
     #[test]
-    fn no_last_recording_fails_to_start() {
-        assert!(LastRecording { path: "/nonexistent/last.wav".into() }.start().is_err());
+    fn a_device_error_becomes_an_error_item() {
+        let frames = run(vec![Msg::Samples(ramp(600, 0)), Msg::Failed(cpal::ErrorKind::DeviceNotAvailable.into()), Msg::Stop]);
+        assert!(frames[0].is_ok());
+        assert!(frames.last().unwrap().is_err());
     }
 }

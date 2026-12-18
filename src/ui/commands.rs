@@ -10,7 +10,7 @@ use super::indicator;
 use crate::autostart::Autostart;
 use crate::config::{Paths, Settings};
 use crate::desktop::Desktop;
-use crate::dictation::ports::{CancelSource, Command, Phase, RetrySource};
+use crate::dictation::ports::{CancelSource, Command, Phase};
 use crate::history::Entry;
 use crate::service::management as api;
 
@@ -19,7 +19,7 @@ pub struct AppState {
     pub phase: watch::Receiver<Phase>,
     pub speech: Desktop,
     pub paths: Paths,
-    pub autostart: Autostart,
+    pub autostart: std::sync::Arc<Autostart>,
     pub settings: Mutex<Settings>,
     pub hotkey_error: Mutex<Option<String>>,
     pub keys: GlobalKeys,
@@ -71,11 +71,6 @@ pub async fn history_delete(state: State<'_, AppState>, id: i64) -> Res<()> {
 }
 
 #[tauri::command]
-pub fn retry(state: State<AppState>) {
-    let _ = state.commands.send(Command::Retry(RetrySource::History));
-}
-
-#[tauri::command]
 pub fn cancel(state: State<AppState>) {
     let _ = state.commands.send(Command::Cancel(CancelSource::Indicator));
 }
@@ -103,14 +98,16 @@ pub struct SettingsView {
 }
 
 #[tauri::command]
-pub fn settings_get(state: State<'_, AppState>) -> Res<SettingsView> {
+pub async fn settings_get(state: State<'_, AppState>) -> Res<SettingsView> {
+    let autostart = state.autostart.clone();
+    let start_at_login = tokio::task::spawn_blocking(move || autostart.is_on()).await.map_err(|e| e.to_string())?.unwrap_or_else(|_| {
+        warn!(event = "autostart.read_failed");
+        false
+    });
     Ok(SettingsView {
         hotkey: state.settings.lock().unwrap().hotkey.clone(),
         hotkey_error: state.hotkey_error.lock().unwrap().clone(),
-        start_at_login: state.autostart.is_on().unwrap_or_else(|_| {
-            warn!(event = "autostart.read_failed");
-            false
-        }),
+        start_at_login,
     })
 }
 
@@ -128,21 +125,26 @@ pub fn hotkey_resume(state: State<AppState>) -> Res<()> {
 }
 
 #[tauri::command]
-pub fn hotkey_set(state: State<AppState>, hotkey: String) -> Res<()> {
-    let mut settings = state.settings.lock().unwrap();
-    if let Err(e) = hotkeys::register(&state.keys, &hotkey) {
-        // a paused hotkey is grabbed again; one still held stays as it is
-        let _ = hotkeys::register(&state.keys, &settings.hotkey);
-        return Err(e);
-    }
-    settings.hotkey = hotkey;
-    *state.hotkey_error.lock().unwrap() = None;
-    saved("hotkey", settings.save(&state.paths.settings))
+pub async fn hotkey_set(state: State<'_, AppState>, hotkey: String) -> Res<()> {
+    let snapshot = {
+        let mut settings = state.settings.lock().unwrap();
+        if let Err(e) = hotkeys::register(&state.keys, &hotkey) {
+            // a paused hotkey is grabbed again; one still held stays as it is
+            let _ = hotkeys::register(&state.keys, &settings.hotkey);
+            return Err(e);
+        }
+        settings.hotkey = hotkey;
+        *state.hotkey_error.lock().unwrap() = None;
+        settings.clone()
+    };
+    let path = state.paths.settings.clone();
+    tokio::task::spawn_blocking(move || saved("hotkey", snapshot.save(&path))).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn start_at_login_set(state: State<AppState>, on: bool) -> Res<()> {
-    saved("autostart", state.autostart.set(on))
+pub async fn start_at_login_set(state: State<'_, AppState>, on: bool) -> Res<()> {
+    let autostart = state.autostart.clone();
+    tokio::task::spawn_blocking(move || saved("autostart", autostart.set(on))).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

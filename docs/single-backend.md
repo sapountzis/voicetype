@@ -4,7 +4,7 @@
 
 The desktop and other local clients use the same socket-activated speech
 service. The systemd user manager owns the listener at
-`$XDG_RUNTIME_DIR/voicetype/transcription-v1.sock`. The daemon accepts exactly
+`$XDG_RUNTIME_DIR/voicetype/transcription-v2.sock`. The daemon accepts exactly
 one inherited listener and checks that it belongs to the registered profile.
 
 Starting a second daemon when the listener is unavailable can leave that
@@ -19,7 +19,7 @@ conflict while allowing clients to reconnect after a restart.
 2. If the connection fails, the desktop checks the socket unit. It can start
    an enabled, inactive socket or wait for activation already in progress.
    It leaves disabled, masked and failed units alone.
-3. Before enabling hotkeys, the desktop verifies the profile UUID, v1 protocol,
+3. Before enabling hotkeys, the desktop verifies the profile UUID, v2 protocol,
    streaming support, audio format and model readiness. The first audio loads
    the model. Five idle minutes release it.
 

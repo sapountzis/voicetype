@@ -16,8 +16,6 @@ const SPEECH: f32 = 0.1;
 enum End {
     /// Open until the guard is dropped, like the microphone
     Guard,
-    /// Closes after the last frame, like last.wav
-    Close,
     /// An error item after the frames
     Fail,
 }
@@ -31,15 +29,14 @@ struct FakeAudio {
 impl AudioSource for FakeAudio {
     fn start(&self) -> anyhow::Result<Recording> {
         let frames = self.frames.clone().ok_or_else(|| anyhow::anyhow!("no device"))?;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(frames.len() + 1);
         for f in frames {
-            tx.send(Ok(f)).unwrap();
+            tx.try_send(Ok(f)).unwrap();
         }
         let guard: Box<dyn Send> = match self.end {
             End::Guard => Box::new(tx),
-            End::Close => Box::new(()),
             End::Fail => {
-                tx.send(Err(anyhow::anyhow!("device unplugged"))).unwrap();
+                tx.try_send(Err(anyhow::anyhow!("device unplugged"))).unwrap();
                 Box::new(tx)
             }
         };
@@ -73,7 +70,6 @@ impl Transcriber for FakeTranscriber {
 #[derive(Default)]
 struct FakeOutput {
     delivered: Mutex<Vec<(String, Target)>>,
-    copied: Mutex<Vec<String>>,
     fail: bool,
 }
 
@@ -91,10 +87,6 @@ impl TextOutput for FakeOutput {
             anyhow::bail!("window gone");
         }
         self.delivered.lock().unwrap().push((text.into(), target.clone()));
-        Ok(())
-    }
-    async fn copy(&self, text: &str) -> anyhow::Result<()> {
-        self.copied.lock().unwrap().push(text.into());
         Ok(())
     }
 }
@@ -149,7 +141,6 @@ impl SpeechService for FakeService {
 
 struct Setup {
     mic: FakeAudio,
-    last: FakeAudio,
     transcriber: FakeTranscriber,
     output: FakeOutput,
 }
@@ -158,7 +149,6 @@ impl Default for Setup {
     fn default() -> Self {
         Setup {
             mic: FakeAudio { frames: Some(speech(20)), end: End::Guard },
-            last: FakeAudio { frames: None, end: End::Close },
             transcriber: FakeTranscriber::default(),
             output: FakeOutput::default(),
         }
@@ -183,7 +173,6 @@ impl Setup {
         let history = Arc::new(Mutex::new(Vec::new()));
         let (controller, Channels { commands, phase, voice, notices }) = Controller::new(Deps {
             microphone: Arc::new(self.mic),
-            last_recording: Arc::new(self.last),
             speech: Arc::new(FakeService { history: history.clone(), transcriber: transcriber.clone() }),
             output: output.clone(),
         });
@@ -246,7 +235,7 @@ async fn cold_start_captures_immediately_without_a_model_ready_signal() {
 }
 
 #[tokio::test]
-async fn a_dictation_is_saved_then_pasted_into_the_target_window() {
+async fn a_dictation_is_pasted_into_the_target_window() {
     let mut app = App::ready().await;
     app.send(Command::Toggle);
     app.wait(Phase::Recording).await;
@@ -276,7 +265,6 @@ async fn ctrl_space_while_transcribing_is_ignored() {
     app.send(Command::Toggle);
     app.wait(Phase::Transcribing).await;
     app.send(Command::Toggle);
-    app.send(Command::Retry(RetrySource::History));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(*app.phase.borrow(), Phase::Transcribing);
     gate.notify_one();
@@ -378,7 +366,7 @@ async fn a_microphone_that_will_not_start_says_so_and_stays_idle() {
 async fn a_microphone_that_stops_mid_dictation_says_so() {
     let mut app = Setup { mic: FakeAudio { frames: Some(speech(5)), end: End::Fail }, ..Default::default() }.ready_app().await;
     app.send(Command::Toggle);
-    assert_eq!(app.notice().await, error("Microphone stopped · retry in tray"));
+    assert_eq!(app.notice().await, error("Microphone stopped"));
     app.wait(Phase::Idle).await;
 }
 
@@ -391,7 +379,7 @@ async fn a_failed_piece_says_transcription_failed() {
     let mut app = Setup { transcriber: t, ..Default::default() }.ready_app().await;
     app.send(Command::Toggle);
     app.send(Command::Toggle);
-    assert_eq!(app.notice().await, error("Transcription failed · retry in tray"));
+    assert_eq!(app.notice().await, error("Transcription failed"));
     app.wait(Phase::Idle).await;
 }
 
@@ -401,7 +389,7 @@ async fn an_unreachable_service_leaves_the_next_hotkey_usable() {
     let mut app = Setup { transcriber: t, ..Default::default() }.ready_app().await;
     app.send(Command::Toggle);
     app.send(Command::Toggle);
-    assert_eq!(app.notice().await, error("Speech unavailable · retry in tray"));
+    assert_eq!(app.notice().await, error("Speech unavailable"));
     app.wait(Phase::Idle).await;
     app.send(Command::Toggle);
     app.send(Command::Toggle);
@@ -413,7 +401,7 @@ async fn a_failed_paste_keeps_the_text_in_history() {
     let mut app = Setup { output: FakeOutput { fail: true, ..Default::default() }, ..Default::default() }.ready_app().await;
     app.send(Command::Toggle);
     app.send(Command::Toggle);
-    assert_eq!(app.notice().await, Notice::Warn("Couldn't paste · text in History".into()));
+    assert_eq!(app.notice().await, Notice::Warn("Couldn't paste".into()));
     assert_eq!(app.saved(), ["hello world"]);
 }
 
@@ -427,35 +415,6 @@ async fn restart_never_discards_an_active_recording() {
     assert_eq!(*app.phase.borrow(), Phase::Recording);
     app.send(Command::Toggle);
     assert_eq!(app.notice().await, Notice::Done);
-}
-
-#[tokio::test]
-async fn retry_transcribes_the_last_recording_and_copies() {
-    let mut app = Setup { last: FakeAudio { frames: Some(speech(30)), end: End::Close }, ..Default::default() }.ready_app().await;
-    app.send(Command::Retry(RetrySource::History));
-    assert_eq!(app.notice().await, info("Copied"));
-    app.wait(Phase::Idle).await;
-    assert_eq!(app.output.copied.lock().unwrap().clone(), ["hello world"]);
-    assert!(app.output.delivered.lock().unwrap().is_empty());
-    assert_eq!(app.saved(), ["hello world"]);
-}
-
-#[tokio::test]
-async fn retry_without_a_recording_says_nothing_to_retry() {
-    let mut app = App::ready().await;
-    app.send(Command::Retry(RetrySource::History));
-    assert_eq!(app.notice().await, info("Nothing to retry"));
-    assert_eq!(*app.phase.borrow(), Phase::Idle);
-}
-
-#[tokio::test]
-async fn retry_outside_idle_is_ignored() {
-    let mut app = Setup { last: FakeAudio { frames: Some(speech(30)), end: End::Close }, ..Default::default() }.ready_app().await;
-    app.send(Command::Toggle);
-    app.wait(Phase::Recording).await;
-    app.send(Command::Retry(RetrySource::History));
-    app.settle_silent().await;
-    assert_eq!(*app.phase.borrow(), Phase::Recording);
 }
 
 #[tokio::test]

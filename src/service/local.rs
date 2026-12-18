@@ -13,11 +13,10 @@ use tokio::time::{interval, timeout};
 use tokio_stream::{StreamExt, wrappers::UnixListenerStream};
 use tonic::transport::{Channel, Endpoint, Server};
 
-use super::recordings::{WINDOW, now};
 use super::{Service, api::transcription_server::TranscriptionServer, management::management_server::ManagementServer};
 use crate::config::Paths;
 
-pub const SOCKET: &str = "transcription-v1.sock";
+pub const SOCKET: &str = "transcription-v2.sock";
 
 fn private_dir(path: &Path) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).recursive(true).create(path)?;
@@ -58,12 +57,7 @@ impl Runtime {
         let digest = format!("{:x}", Sha256::digest(data.as_os_str().as_encoded_bytes()));
         let directory = root.join(&digest[..20]);
         private_dir(&directory)?;
-        Ok(Self {
-            public: root.join(SOCKET),
-            management: directory.join("admin.sock"),
-            worker: directory.join("asr.sock"),
-            root,
-        })
+        Ok(Self { public: root.join(SOCKET), management: directory.join("admin.sock"), worker: directory.join("asr.sock"), root })
     }
 }
 
@@ -115,7 +109,7 @@ fn incoming(listener: UnixListener) -> impl tokio_stream::Stream<Item = std::io:
 
 pub async fn serve(paths: Paths, profile: Vec<u8>, listener: StdListener) -> Result<()> {
     let starting = super::profile::installation_lock()?;
-    let _lock = engine_lock(&paths)?;
+    let lock = engine_lock(&paths)?;
     drop(starting);
     let runtime = Runtime::new(&paths)?;
     let public = {
@@ -137,7 +131,7 @@ pub async fn serve(paths: Paths, profile: Vec<u8>, listener: StdListener) -> Res
         ensure!(meta.file_type().is_socket() && meta.uid() == geteuid().as_raw(), "Unexpected worker path");
         fs::remove_file(&runtime.worker)?;
     }
-    let service = Service::new(paths, profile, runtime.worker)?;
+    let service = Service::new(paths, profile, runtime.worker, lock.try_clone()?)?;
     let speech = Server::builder()
         .max_concurrent_streams(32)
         .add_service(TranscriptionServer::new(service.clone()).max_decoding_message_size(8192))
@@ -152,12 +146,21 @@ pub async fn serve(paths: Paths, profile: Vec<u8>, listener: StdListener) -> Res
         r = speech => r,
         r = &mut admin => r,
         _ = term.recv() => Ok(()),
-        _ = service.maintenance() => {
+        _ = service.maintenance() => unreachable!(),
+        _ = service.0.shutdown.cancelled() => {
             // Give Drain its acknowledgement even with long-running Watch streams.
             let _ = timeout(Duration::from_millis(500), &mut admin).await;
             Ok(())
         },
     };
+    let idle = service.0.gate.lock().unwrap().close();
+    service.0.shutdown.cancel();
+    if let Some(idle) = idle {
+        idle.notified().await;
+    }
+    if service.0.store.stop().await.is_err() {
+        tracing::warn!(event = "history.flush_timeout");
+    }
     service.0.model.unload().await;
     let _ = fs::remove_file(runtime.management);
     result.map_err(Into::into)
@@ -166,21 +169,21 @@ pub async fn serve(paths: Paths, profile: Vec<u8>, listener: StdListener) -> Res
 impl Service {
     async fn maintenance(&self) {
         let mut tick = interval(Duration::from_secs(2));
-        let mut cleanup = interval(Duration::from_secs(60));
         loop {
-            tokio::select! {
-                _ = self.0.shutdown.cancelled() => return,
-                _ = cleanup.tick() => {
-                    if self.0.ledger.lock().unwrap().history.expire(now()-WINDOW).is_err() {
-                        tracing::warn!(event="receipt.expiry_failed");
-                    }
-                }
-                _ = tick.tick() => {
-                    let ready = crate::provision::configured(&self.0.paths);
-                    if *self.0.available.borrow()!=ready {
-                        self.0.available.send_replace(ready);
-                        self.changed();
-                    }
+            tick.tick().await;
+            let paths = self.0.paths.clone();
+            let ready = self.0.model.warm().await
+                || tokio::task::spawn_blocking(move || crate::provision::configured(&paths)).await.unwrap_or(false);
+            if *self.0.available.borrow() != ready {
+                self.0.available.send_replace(ready);
+                self.changed();
+            }
+            let _guard = self.0.vocabulary_io.lock().await;
+            if let Ok(content) = self.read_words().await {
+                let words = crate::vocabulary::parse(&content);
+                if *self.0.vocabulary.borrow() != words {
+                    self.0.vocabulary.send_replace(words);
+                    self.changed();
                 }
             }
         }

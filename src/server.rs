@@ -44,6 +44,10 @@ impl Model {
         Self { paths, inference: Mutex::new(Arc::new(Asr::new(&socket))), socket, generation: Mutex::new(None) }
     }
 
+    pub(crate) async fn warm(&self) -> bool {
+        self.generation.lock().await.as_ref().is_some_and(|g| *g.state.borrow() == State::Ready && !g.task.is_finished())
+    }
+
     pub async fn acquire(&self) -> watch::Receiver<State> {
         let mut current = self.generation.lock().await;
         if let Some(worker) = current.as_ref() {

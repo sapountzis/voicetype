@@ -11,8 +11,6 @@ pub enum Command {
     Toggle,
     /// Esc, or the pill's cancel button
     Cancel(CancelSource),
-    /// Tray or History: transcribe the last recording again
-    Retry(RetrySource),
     /// Tray
     RestartServer,
     /// A session: all pieces done, or the first failure
@@ -25,12 +23,6 @@ pub enum CancelSource {
     Indicator,
 }
 
-#[derive(Debug)]
-pub enum RetrySource {
-    Tray,
-    History,
-}
-
 impl Command {
     /// Never format the command itself. Transcribed contains the user's text.
     pub fn description(&self) -> (&'static str, &'static str) {
@@ -38,8 +30,6 @@ impl Command {
             Self::Toggle => ("Toggle", "hotkey"),
             Self::Cancel(CancelSource::Hotkey) => ("Cancel", "hotkey"),
             Self::Cancel(CancelSource::Indicator) => ("Cancel", "indicator"),
-            Self::Retry(RetrySource::Tray) => ("Retry", "tray"),
-            Self::Retry(RetrySource::History) => ("Retry", "history"),
             Self::RestartServer => ("RestartServer", "tray"),
             Self::Transcribed { .. } => ("Transcribed", "session"),
         }
@@ -91,7 +81,7 @@ pub type Frame = [f32; FRAME_LEN];
 pub const FRAME_LEN: usize = 512;
 pub const SAMPLE_RATE: u32 = 16_000;
 
-pub type Frames = mpsc::UnboundedReceiver<anyhow::Result<Frame>>;
+pub type Frames = mpsc::Receiver<anyhow::Result<Frame>>;
 
 #[async_trait]
 pub trait SpeechService: Send + Sync {
@@ -107,7 +97,7 @@ pub trait SpeechService: Send + Sync {
 pub struct Recording {
     /// An `Err` item: the source failed. A close: it ended normally.
     pub frames: Frames,
-    /// Dropping it ends the source, and returns once last.wav is complete.
+    /// Dropping it ends capture and releases the microphone.
     pub guard: Box<dyn Send>,
 }
 
@@ -141,6 +131,4 @@ pub trait TextOutput: Send + Sync {
     /// When recording starts
     async fn capture_target(&self) -> Target;
     async fn deliver(&self, text: &str, target: &Target) -> anyhow::Result<()>;
-    /// Retry, whose window is gone
-    async fn copy(&self, text: &str) -> anyhow::Result<()>;
 }

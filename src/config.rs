@@ -10,9 +10,7 @@ pub struct Paths {
     pub settings: PathBuf,
     pub vocabulary: PathBuf,
     pub history: PathBuf,
-    pub last_recording: PathBuf,
     pub logs: PathBuf,
-    pub tray: PathBuf,
     pub models: PathBuf,
     pub cache: PathBuf,
 }
@@ -49,9 +47,7 @@ impl Paths {
             settings: config.join("settings.toml"),
             vocabulary: config.join("vocabulary.txt"),
             history: data.join("history.db"),
-            last_recording: state.join("last.wav"),
             logs: state.join("logs"),
-            tray: state.join("tray"),
             state,
         })
     }

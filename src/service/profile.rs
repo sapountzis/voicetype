@@ -17,7 +17,7 @@ const MARKER: &str = "# Managed by Voice Type\n";
 const SOCKET_UNIT: &str = "[Unit]
 Description=Voice Type local speech
 [Socket]
-ListenStream=%t/voicetype/transcription-v1.sock
+ListenStream=%t/voicetype/transcription-v2.sock
 DirectoryMode=0700
 SocketMode=0600
 RemoveOnStop=yes
@@ -128,7 +128,9 @@ pub async fn connect(paths: &Paths) -> Result<(Vec<u8>, Runtime, tonic::transpor
         cmd.kill_on_drop(true).env("XDG_CONFIG_HOME", config()?).args(["--user", "--no-ask-password"]).args(args);
         Ok(cmd)
     };
-    let state = run(&["show", SOCKET, "-p", "UnitFileState", "-p", "ActiveState"])?.output().await
+    let state = run(&["show", SOCKET, "-p", "UnitFileState", "-p", "ActiveState"])?
+        .output()
+        .await
         .context("Speech requires a systemd user session.")?;
     ensure!(state.status.success(), "Check your systemd user session and voicetype.socket.");
     if needs_start(&String::from_utf8_lossy(&state.stdout))? {
@@ -276,7 +278,22 @@ pub fn set(paths: &Paths, enable: bool, switch: bool) -> Result<()> {
 pub fn refresh(paths: &Paths) -> Result<()> {
     // The executable path is stable across upgrades. Preserve the user's unit state.
     if registration_id(paths)?.is_some() && managed() {
-        systemctl(&["daemon-reload"])?;
+        let _operation = operation_lock(paths)?;
+        let socket = config()?.join("systemd/user").join(SOCKET);
+        let unit = fs::read_to_string(&socket)?;
+        let expected = format!("{MARKER}{SOCKET_UNIT}");
+        if unit != expected {
+            ensure!(socket.symlink_metadata()?.is_file() && unit.starts_with(MARKER), "Unmanaged speech socket");
+            let idle = drain(paths)?;
+            let temp = socket.with_extension(uuid::Uuid::new_v4().to_string());
+            fs::write(&temp, expected)?;
+            fs::rename(&temp, &socket)?;
+            systemctl(&["daemon-reload"])?;
+            drop(idle);
+            systemctl(&["try-restart", SOCKET])?;
+        } else {
+            systemctl(&["daemon-reload"])?;
+        }
     }
     Ok(())
 }

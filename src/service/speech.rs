@@ -11,10 +11,9 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::Service;
 use super::api::{event::Change, input::Frame, transcription_server::Transcription, *};
-use super::recordings::{Attempt, MAX_CHUNK, MAX_SAMPLES, WINDOW, result};
+use super::recordings::{Gate, MAX_CHUNK, MAX_SAMPLES, Permit, append};
 use crate::dictation::pipeline::{Observation, Pipeline, snapshot};
-use crate::dictation::segmenter::detector;
-use crate::provision::{ONNX, SILERO};
+use crate::dictation::segmenter::session_detector;
 use crate::server::State as Worker;
 
 type Events = mpsc::Sender<Result<Event, Status>>;
@@ -35,7 +34,7 @@ async fn forward(observations: Vec<Observation>, events: &Events, pieces: &Piece
 }
 
 fn invalid() -> Status {
-    Status::invalid_argument("Expected Open, ordered audio, then Finish or Cancel")
+    Status::invalid_argument("Expected Open, ordered audio, then Finish")
 }
 fn model() -> Status {
     Status::unavailable("Speech engine unavailable")
@@ -66,12 +65,11 @@ async fn frame(input: &mut Streaming<Input>) -> Result<Frame, Status> {
 impl Service {
     fn capabilities(&self, ready: bool) -> Capabilities {
         Capabilities {
-            major: 1,
+            major: 2,
             profile: self.0.profile.clone(),
             ready,
             format: Format::PcmS16leMono16000.into(),
             streaming: true,
-            recovery_seconds: (WINDOW / 1000) as u64,
             max_chunk_bytes: MAX_CHUNK as u32,
             max_samples: MAX_SAMPLES,
         }
@@ -79,41 +77,29 @@ impl Service {
 
     async fn upload(
         &self,
-        first: Audio,
         mut input: Streaming<Input>,
-        attempt: &mut Attempt,
+        first: Audio,
+        permit: &mut Permit,
         events: &Events,
         pieces: Pieces,
-    ) -> Result<(), Status> {
-        let resources = self.0.paths.resources.clone();
-        let vad = tokio::task::spawn_blocking(move || detector(&resources.join(ONNX), &resources.join(SILERO)))
-            .await
-            .map_err(|_| model())?
-            .map_err(|_| model())?;
-        let mut pipeline = Pipeline::new(vad);
-        forward(pipeline.push(&first.pcm).map_err(|_| failed())?, events, &pieces).await?;
+    ) -> Result<u32, Status> {
+        let mut samples = 0;
+        let mut pipeline = Pipeline::new(session_detector(permit.session()));
+        let mut item = Frame::Audio(first);
         loop {
-            let item = tokio::select! {
-                _ = events.closed() => return Err(Status::cancelled("Consumer disconnected")),
-                item = frame(&mut input) => item?,
-            };
             match item {
                 Frame::Audio(a) => {
-                    attempt.append(a.offset, &a.pcm)?;
+                    append(&mut samples, &a)?;
                     forward(pipeline.push(&a.pcm).map_err(|_| failed())?, events, &pieces).await?;
                 }
-                Frame::Finish(samples) => {
-                    attempt.finish(samples)?;
-                    // Once accepted, loss of the reply must not abort inference.
-                    let _ = emit(events, Change::Phase(Phase::Finishing.into()));
-                    return forward(pipeline.finish().map_err(|_| failed())?, events, &pieces).await;
-                }
-                Frame::Cancel(_) => {
-                    self.resolve_recording(attempt.id.clone(), true)?;
-                    return Err(Status::cancelled("Cancelled"));
+                Frame::Finish(total) if total == samples && samples > 0 => {
+                    emit(events, Change::Phase(Phase::Finishing.into()))?;
+                    forward(pipeline.finish().map_err(|_| failed())?, events, &pieces).await?;
+                    return Ok(samples);
                 }
                 _ => return Err(invalid()),
             }
+            item = frame(&mut input).await?;
         }
     }
 
@@ -129,10 +115,19 @@ impl Service {
             while let Some(piece) = pieces.recv().await {
                 // One outstanding request per recording. Tokio's FIFO mutex gives
                 // other ready recordings a turn before this one's next piece.
-                let reply = self.0.model.inference.lock().await.transcribe(&piece, &vocabulary).await.map_err(|error| match error {
+                let queued = std::time::Instant::now();
+                let engine = self.0.model.inference.lock().await;
+                let started = std::time::Instant::now();
+                let reply = engine.transcribe(&piece, &vocabulary).await.map_err(|error| match error {
                     crate::dictation::ports::TranscribeError::ServerUnreachable => model(),
                     _ => failed(),
                 })?;
+                drop(engine);
+                tracing::info!(
+                    event = "inference.completed",
+                    wait_ms = (started - queued).as_millis() as u64,
+                    elapsed_ms = started.elapsed().as_millis() as u64
+                );
                 texts.push(reply);
                 let text = snapshot(&texts);
                 if text.len() > 128 * 1024 {
@@ -148,31 +143,17 @@ impl Service {
         }
     }
 
-    async fn run_attempt(&self, mut input: Streaming<Input>, mut attempt: Attempt, events: &Events) -> Result<Outcome, Status> {
-        let stop = attempt.stop.clone();
-        let vocabulary = crate::vocabulary::load(&self.0.paths.vocabulary);
-        let work = async {
-            let first = tokio::select! {
-                _ = events.closed() => return Err(Status::cancelled("Disconnected")),
-                item = frame(&mut input) => item?,
-            };
-            if matches!(first, Frame::Cancel(_)) {
-                return self.resolve_recording(attempt.id.clone(), true);
-            }
-            let Frame::Audio(audio) = first else {
-                return Err(invalid());
-            };
-            attempt.append(audio.offset, &audio.pcm)?;
-            let (send, recv) = mpsc::channel(QUEUED_PIECES);
-            let (_, text) =
-                tokio::try_join!(self.upload(audio, input, &mut attempt, events, send), self.recognize(recv, events, vocabulary),)?;
-            attempt.commit(text)
-        };
-        tokio::select! {
-            biased;
-            _ = stop.cancelled() => Ok(result(State::Cancelled)),
-            outcome = work => if stop.is_cancelled() { Ok(result(State::Cancelled)) } else { outcome },
+    async fn run(&self, mut input: Streaming<Input>, open: Open, permit: &mut Permit, events: &Events) -> Result<Outcome, Status> {
+        let Frame::Audio(first) = frame(&mut input).await? else { return Err(invalid()) };
+        let vocabulary = self.0.vocabulary.borrow().clone();
+        let (send, recv) = mpsc::channel(QUEUED_PIECES);
+        let (samples, text) = tokio::try_join!(self.upload(input, first, permit, events, send), self.recognize(recv, events, vocabulary))?;
+        if events.is_closed() {
+            return Err(Status::cancelled("Consumer disconnected"));
         }
+        let history =
+            if !open.save_history || text.is_empty() { HistoryStatus::Skipped } else { self.0.store.save(&text, samples, open.desktop) };
+        Ok(Outcome { text, history: history.into() })
     }
 }
 
@@ -193,24 +174,33 @@ impl Transcription for Service {
         let Frame::Open(open) = frame(&mut input).await? else {
             return Err(invalid());
         };
-        if open.major != 1 || open.format() != Format::PcmS16leMono16000 {
+        if open.major != 2 || open.format() != Format::PcmS16leMono16000 {
             return Err(Status::unimplemented("Unsupported version or audio format"));
         }
-        let attempt = self.admit(open)?;
+        if open.profile != self.0.profile {
+            return Err(Status::failed_precondition("Profile changed"));
+        }
+        if !*self.0.available.borrow() {
+            return Err(model());
+        }
+        let mut permit = Gate::acquire(&self.0.gate)?;
         let (events, rx) = mpsc::channel(64);
         emit(&events, Change::Phase(Phase::Starting.into()))?;
         let service = self.clone();
         tokio::spawn(async move {
-            let result = service.run_attempt(input, attempt, &events).await;
-            let _ = timeout(Duration::from_secs(5), events.send(result.map(|o| Event { change: Some(Change::Result(o)) }))).await;
+            let result = tokio::select! {
+                biased;
+                _ = service.0.shutdown.cancelled() => return,
+                _ = events.closed() => return,
+                result = service.run(input, open, &mut permit, &events) => result,
+            };
+            let terminal = result.map(|o| Event { change: Some(Change::Result(o)) });
+            tokio::select! {
+                _ = service.0.shutdown.cancelled() => {},
+                _ = timeout(Duration::from_secs(5), events.send(terminal)) => {},
+            }
         });
         Ok(Response::new(ReceiverStream::new(rx)))
-    }
-    async fn resolve(&self, id: Request<Recording>) -> Result<Response<Outcome>, Status> {
-        self.resolve_recording(id.into_inner(), false).map(Response::new)
-    }
-    async fn cancel(&self, id: Request<Recording>) -> Result<Response<Outcome>, Status> {
-        self.resolve_recording(id.into_inner(), true).map(Response::new)
     }
 }
 
@@ -219,7 +209,7 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn burst_replay_survives_a_cold_worker_without_losing_pieces() {
+    async fn burst_upload_survives_a_cold_worker_without_losing_pieces() {
         let (events, _rx) = mpsc::channel(1);
         let (tx, mut worker) = mpsc::channel(QUEUED_PIECES);
         let pieces = (0..60).map(|i| Observation::Piece(vec![i as f32])).collect();

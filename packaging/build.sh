@@ -13,7 +13,7 @@ trap 'rm -rf "$stage"' EXIT
 app=$stage/app
 mkdir -p "$app/inference/vendor" "$app/licenses"
 install -m755 target/release/{voicetype,voicetyped} "$app/"
-install -Dm644 -t "$app/api/v1" api/v1/{transcription.proto,fixtures.json}
+install -Dm644 -t "$app/api/v2" api/v2/{transcription.proto,fixtures.json}
 install -m644 LICENSE "$app/"
 install -m644 icons/logo.svg "$app/"
 install -m755 inference/serve.sh "$app/inference/"
@@ -39,7 +39,7 @@ cp target/packaging/{silero-LICENSE,onnxruntime-LICENSE,ThirdPartyNotices.txt} w
 chmod -R u+rwX,go+rX "$app"
 (
   cd "$app"
-  sha256sum voicetype voicetyped api/v1/{transcription.proto,fixtures.json} >runtime.sha256
+  sha256sum voicetype voicetyped api/v2/{transcription.proto,fixtures.json} >runtime.sha256
   find vendor inference -type f -print0 | sort -z | xargs -0 sha256sum >>runtime.sha256
 )
 install -m755 run.sh "$stage/"

@@ -59,7 +59,6 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
               transition: color var(--fast), background var(--fast); }
 .seg button:hover { color: var(--fg); }
 .seg button.on { background: var(--raised); color: var(--fg); box-shadow: var(--shadow-sm); }
-#retry { justify-self: end; }
 
 .btn { height: 34px; padding: 0 16px; border-radius: var(--r-md); border: 1px solid var(--line-strong); background: var(--raised);
        font-size: 14px; font-weight: 500; transition: background var(--fast), border-color var(--fast), color var(--fast), opacity var(--fast); }

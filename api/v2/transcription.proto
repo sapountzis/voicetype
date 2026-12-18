@@ -1,13 +1,11 @@
 syntax = "proto3";
-package voicetype.v1;
+package voicetype.v2;
 
 // Linux, per-user Unix socket. Each Transcribe stream carries exactly one attempt.
 service Transcription {
   rpc GetCapabilities(Empty) returns (Capabilities);
   rpc WatchCapabilities(Empty) returns (stream Capabilities);
   rpc Transcribe(stream Input) returns (stream Event);
-  rpc Resolve(Recording) returns (Outcome);
-  rpc Cancel(Recording) returns (Outcome);
 }
 
 message Empty {}
@@ -21,18 +19,12 @@ message Capabilities {
   bool ready = 3;
   Format format = 4;
   bool streaming = 5;
-  uint64 recovery_seconds = 6;
   uint32 max_chunk_bytes = 7;
   uint32 max_samples = 8;
 }
-message Recording {
-  bytes profile = 1; // as returned by GetCapabilities
-  bytes key = 2; // random, private 32-byte value, stable across attempts
-  int64 started_ms = 3; // original Unix milliseconds, never reset on retry
-}
 message Open {
   uint32 major = 1;
-  Recording recording = 2;
+  bytes profile = 2;
   Format format = 3;
   bool save_history = 4;
   bool desktop = 5; // source label only, grants no access
@@ -46,7 +38,6 @@ message Input {
     Open open = 1;
     Audio audio = 2;
     uint32 finish = 3; // total samples. Half-close alone abandons the attempt.
-    Empty cancel = 4;
   }
 }
 message Speech {
@@ -58,7 +49,7 @@ enum Phase {
   STARTING = 1; // accepted, begin upload
   LOADING = 2;
   READY = 3;
-  FINISHING = 4; // Finish accepted. Resolve if delivery is interrupted.
+  FINISHING = 4; // Finish accepted.
 }
 message Event {
   oneof change {
@@ -68,18 +59,12 @@ message Event {
     Outcome result = 4;
   }
 }
-enum State {
-  UNKNOWN = 0;
-  ACTIVE = 1;
-  INCOMPLETE = 2;
-  COMMITTED = 3;
-  NO_SPEECH = 4;
-  CANCELLED = 5;
-  DELETED = 6;
-  EXPIRED = 7;
-  FINALIZING = 8;
+enum HistoryStatus {
+  SKIPPED = 0;
+  QUEUED = 1;
+  UNAVAILABLE = 2;
 }
 message Outcome {
-  State state = 1;
-  string text = 2;
+  string text = 1; // Empty for no speech. A final result is independent of storage.
+  HistoryStatus history = 2;
 }

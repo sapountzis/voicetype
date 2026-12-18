@@ -22,8 +22,8 @@ tar -xOf "$dist/voicetype-linux-$arch.tar.gz" app/licenses/Rust.txt | cmp "$noti
 bin=$tmp/deb/usr/bin/voicetype
 test -x "$tmp/deb/usr/lib/voicetype/voicetyped"
 test ! -e "$tmp/deb/usr/bin/voicetyped"
-cmp api/v1/transcription.proto "$tmp/deb/usr/lib/voicetype/api/v1/transcription.proto"
-cmp api/v1/fixtures.json "$tmp/deb/usr/lib/voicetype/api/v1/fixtures.json"
+cmp api/v2/transcription.proto "$tmp/deb/usr/lib/voicetype/api/v2/transcription.proto"
+cmp api/v2/fixtures.json "$tmp/deb/usr/lib/voicetype/api/v2/fixtures.json"
 "$bin" setup --dry-run --json >"$tmp/plan"
 test ! -e "$HOME"
 python3 - "$tmp/plan" <<'PY'
@@ -55,7 +55,7 @@ test -z "$(find "$HOME" -name '*.part' -o -name '*.gguf')"
 test -x "$HOME/.local/bin/voicetype"
 test -x "$HOME/.local/lib/voicetype/app/voicetyped"
 test ! -e "$HOME/.local/bin/voicetyped"
-test ! -S "$XDG_RUNTIME_DIR/voicetype/transcription-v1.sock"
+test ! -S "$XDG_RUNTIME_DIR/voicetype/transcription-v2.sock"
 test -f "$HOME/.local/share/applications/voicetype.desktop"
 portable="$tmp/portable copy"
 ./install.sh --from "$dist" --portable "$portable" --app-only

@@ -55,6 +55,12 @@ cp "$reg" "$tmp/original"
 : >"$HOME/manager"
 target/release/voicetype --portable "$one" --refresh
 if grep -Eq 'enable|disable|reset-failed| start ' "$HOME/manager"; then exit 1; fi
+# A managed upgrade replaces the listener without changing opt-in or identity.
+printf '# Managed by Voice Type\n[Socket]\nListenStream=%%t/voicetype/old.sock\n' >"$units/voicetype.socket"
+target/release/voicetype --portable "$one" --refresh
+grep -Fxq 'ListenStream=%t/voicetype/transcription-v2.sock' "$units/voicetype.socket"
+grep -q 'try-restart voicetype.socket' "$HOME/manager"
+cmp "$reg" "$tmp/original"
 first on
 grep -q 'reset-failed voicetype.socket voicetype.service' "$HOME/manager"
 cmp "$reg" "$tmp/original"

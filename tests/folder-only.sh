@@ -10,5 +10,5 @@ VOICETYPE_BIN=$ROOT/target/debug/voicetype timeout -s INT "${1:-8}" \
 out=$(grep -E 'O_WRONLY|O_RDWR|O_CREAT|mkdir|rename|unlink|symlink|link\(' "$LOG" | grep -v ' = -1 ' |
   grep -oE '"[^"]+"' | tr -d '"' | grep '^/' | sort -u |
   grep -vE "^($ROOT|/dev/|/proc/|/sys/|/run/user/[0-9]+/(dconf|at-spi|bus|pulse|pipewire)|/tmp/\.X11-unix|/dev/shm/)" |
-  grep -vE "^(${XDG_RUNTIME_DIR:-/tmp}/voicetype|/tmp/voicetype-$UID)(/[a-f0-9]{20})?(/(profile.lock|admin.sock|transcription-v1.sock|asr.sock))?$")
+  grep -vE "^(${XDG_RUNTIME_DIR:-/tmp}/voicetype|/tmp/voicetype-$UID)(/[a-f0-9]{20})?(/(profile.lock|admin.sock|transcription-v2.sock|asr.sock))?$")
 [ -z "$out" ] || { echo "$out"; exit 1; }

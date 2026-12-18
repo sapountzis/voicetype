@@ -9,10 +9,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::desktop::Desktop;
 use crate::service::profile;
-use crate::audio::{LastRecording, Microphone, recording_sound};
+use crate::audio::{Microphone, recording_sound};
 use crate::autostart::Autostart;
 use crate::config::{Paths, Settings};
-use crate::dictation::ports::{CancelSource, Command, Notice, Phase, RetrySource, Voice};
+use crate::dictation::ports::{CancelSource, Command, Notice, Phase, Voice};
 use crate::dictation::{Channels, Controller, Deps};
 use crate::output::paste::Paste;
 use crate::ui::commands::{self, AppState};
@@ -67,7 +67,6 @@ fn desktop(paths: Paths) -> anyhow::Result<i32> {
             commands::get_phase,
             commands::history_list,
             commands::history_delete,
-            commands::retry,
             commands::cancel,
             commands::hide_pill,
             commands::hide_main,
@@ -174,11 +173,10 @@ fn initialize<T, E>(stage: &'static str, result: Result<T, E>) -> Result<T, E> {
 fn setup(app: &AppHandle<Wry>, paths: Paths, speech: Desktop) -> anyhow::Result<()> {
     let started = Instant::now();
     initialize("settings_dir", std::fs::create_dir_all(paths.settings.parent().unwrap()))?;
-    initialize("history_dir", std::fs::create_dir_all(paths.history.parent().unwrap()))?;
-    initialize("tray_dir", std::fs::create_dir_all(&paths.tray))?;
+    let tray_dir = crate::service::local::Runtime::new(&paths)?.root.join("tray");
+    initialize("tray_dir", std::fs::create_dir_all(&tray_dir))?;
     let (controller, channels) = Controller::new(Deps {
-        microphone: Arc::new(Microphone { path: paths.last_recording.clone() }),
-        last_recording: Arc::new(LastRecording { path: paths.last_recording.clone() }),
+        microphone: Arc::new(Microphone),
         speech: Arc::new(speech.clone()),
         output: Arc::new(Paste { app: app.clone() }),
     });
@@ -205,7 +203,7 @@ fn setup(app: &AppHandle<Wry>, paths: Paths, speech: Desktop) -> anyhow::Result<
         commands: commands.clone(),
         phase: phase.clone(),
         speech: speech.clone(),
-        autostart: initialize("autostart", Autostart::new(&launcher))?,
+        autostart: Arc::new(initialize("autostart", Autostart::new(&launcher))?),
         settings: Mutex::new(settings),
         hotkey_error: Mutex::new(hotkey_error),
         keys,
@@ -213,13 +211,10 @@ fn setup(app: &AppHandle<Wry>, paths: Paths, speech: Desktop) -> anyhow::Result<
     });
 
     initialize("indicator", indicator::create(app))?;
-    let tray = initialize("tray", Tray::create(app, &paths.tray, {
+    let tray = initialize("tray", Tray::create(app, &tray_dir, {
         let commands = commands.clone();
         move |app, action| match action {
             Action::Open => open_main(app),
-            Action::Retry => {
-                let _ = commands.send(Command::Retry(RetrySource::Tray));
-            }
             Action::RestartServer => {
                 let _ = commands.send(Command::RestartServer);
             }
@@ -235,8 +230,8 @@ fn setup(app: &AppHandle<Wry>, paths: Paths, speech: Desktop) -> anyhow::Result<
 
     let observer = app.clone();
     tauri::async_runtime::spawn(async move {
-        speech.observe(|| {
-            if observer.emit_to("main","history-changed",()).is_err() {
+        speech.observe(|lost| {
+            if observer.emit_to("main","history-changed", lost).is_err() {
                 warn!(event="ui.emit_failed",channel="history");
             }
         }).await;

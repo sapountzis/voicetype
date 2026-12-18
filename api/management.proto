@@ -16,6 +16,9 @@ message StatusReport {
   bool busy = 2;
   bool ready = 3;
   bytes profile = 4;
+  uint64 pending = 5;
+  uint64 dropped = 6;
+  uint64 failed = 7;
 }
 message Page { int64 before = 1; }
 message EntryId { int64 id = 1; }

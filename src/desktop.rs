@@ -26,35 +26,42 @@ use crate::service::{
 
 type Admin = ManagementClient<Channel>;
 type Speech = TranscriptionClient<Channel>;
+type Connection = (Speech, Vec<u8>, Runtime);
 
 #[derive(Clone)]
 pub struct Desktop {
     paths: Paths,
-    connecting: Arc<Mutex<()>>,
+    connection: Arc<Mutex<Option<Connection>>>,
 }
 
 impl Desktop {
     pub fn new(paths: Paths) -> Self {
-        Self { paths, connecting: Arc::new(Mutex::new(())) }
+        Self { paths, connection: Arc::new(Mutex::new(None)) }
     }
 
-    async fn connect(&self) -> Result<(Speech, Vec<u8>, Runtime)> {
+    async fn connect(&self) -> Result<Connection> {
         timeout(Duration::from_secs(8), async {
-            let _guard = self.connecting.lock().await;
+            let mut cached = self.connection.lock().await;
+            if let Some(connection) = cached.as_ref() {
+                return Ok(connection.clone());
+            }
             let (id, runtime, channel) = profile::connect(&self.paths).await?;
             let mut client = Speech::new(channel);
             let capabilities = client.get_capabilities(Empty {}).await?.into_inner();
             ensure!(
-                capabilities.major == 1
+                capabilities.major == 2
                     && capabilities.format() == Format::PcmS16leMono16000
                     && capabilities.streaming
                     && id == capabilities.profile,
                 "Incompatible speech service. Run voicetype repair."
             );
             ensure!(capabilities.ready, "Speech files unavailable. Run voicetype repair.");
-            Ok((client, id, runtime))
+            let connection = (client, id, runtime);
+            *cached = Some(connection.clone());
+            Ok(connection)
         })
-        .await.context("Speech service timed out. Run voicetype doctor.")?
+        .await
+        .context("Speech service timed out. Run voicetype doctor.")?
     }
 
     pub async fn ready(&self) -> Result<()> {
@@ -69,18 +76,19 @@ impl Desktop {
         Ok(client)
     }
 
-    pub async fn observe(&self, changed: impl Fn()) {
+    pub async fn observe(&self, changed: impl Fn(u64)) {
         let mut delay = 1;
         loop {
             if let Ok(mut admin) = self.admin().await
                 && let Ok(response) = admin.watch(management::Empty {}).await
             {
                 let mut stream = response.into_inner();
-                while let Ok(Some(_)) = stream.message().await {
+                while let Ok(Some(status)) = stream.message().await {
                     delay = 1;
-                    changed();
+                    changed(status.dropped + status.failed);
                 }
             }
+            self.connection.lock().await.take();
             sleep(Duration::from_secs(delay)).await;
             delay = (delay * 2).min(30);
         }
@@ -88,18 +96,9 @@ impl Desktop {
 
     async fn stream(&self, frames: ports::Frames, voice: watch::Sender<Voice>, cancel: CancellationToken) -> Result<Dictation, Failure> {
         let (mut client, profile, _) = self.connect().await.map_err(|_| Failure::Server)?;
-        let key = [uuid::Uuid::new_v4().as_bytes().as_slice(), uuid::Uuid::new_v4().as_bytes().as_slice()].concat();
-        let recording = Recording { profile, key, started_ms: crate::service::now() };
-        let open = Open {
-            major: 1,
-            recording: Some(recording.clone()),
-            format: Format::PcmS16leMono16000.into(),
-            save_history: true,
-            desktop: true,
-        };
+        let open = Open { major: 2, profile, format: Format::PcmS16leMono16000.into(), save_history: true, desktop: true };
         let (tx, rx) = mpsc::channel(16);
         tx.send(Input { frame: Some(Frame::Open(open)) }).await.map_err(|_| Failure::Server)?;
-        let mut control = client.clone();
         let work = async {
             let mut stream = timeout(Duration::from_secs(8), client.transcribe(ReceiverStream::new(rx)))
                 .await
@@ -119,7 +118,6 @@ impl Desktop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                let _ = timeout(Duration::from_secs(3), control.cancel(recording)).await;
                 Err(Failure::Transcription)
             }
             result = work => result,
@@ -128,24 +126,30 @@ impl Desktop {
 }
 
 // The service bounds each inference call. A deadline on the whole exchange
-// would discard healthy results when a replay has many pieces left at Finish.
+// would discard healthy results when many pieces remain at Finish.
 async fn exchange(
     frames: ports::Frames,
     tx: mpsc::Sender<Input>,
     voice: watch::Sender<Voice>,
     mut stream: impl Stream<Item = Result<Event, tonic::Status>> + Unpin,
 ) -> Result<Dictation, Failure> {
+    let started = std::time::Instant::now();
     let upload = send_frames(frames, tx, voice.clone());
     let receive = async {
+        let mut first = true;
         loop {
             let event = stream.next().await.ok_or(Failure::Server)?.map_err(|_| Failure::Transcription)?;
             match event.change {
-                Some(Change::Speech(s)) => voice.send_modify(|v| v.speaking = s.speaking),
+                Some(Change::Speech(s)) => {
+                    if first {
+                        tracing::info!(event = "speech.first_progress", elapsed_ms = started.elapsed().as_millis() as u64);
+                        first = false;
+                    }
+                    voice.send_modify(|v| v.speaking = s.speaking)
+                }
                 Some(Change::Result(outcome)) => {
-                    return match outcome.state() {
-                        State::Committed | State::NoSpeech => Ok(outcome.text),
-                        _ => Err(Failure::Transcription),
-                    };
+                    tracing::info!(event="history.submission",status=?outcome.history());
+                    return Ok(outcome.text);
                 }
                 _ => {}
             }
@@ -156,7 +160,9 @@ async fn exchange(
         finished = upload => finished?,
         early = &mut receive => return Err(early.err().unwrap_or(Failure::Server)),
     };
+    let finished = std::time::Instant::now();
     let text = receive.await?;
+    tracing::info!(event = "speech.final", elapsed_ms = finished.elapsed().as_millis() as u64);
     Ok(Dictation { text, duration })
 }
 
@@ -164,6 +170,9 @@ async fn send_frames(mut frames: ports::Frames, tx: mpsc::Sender<Input>, voice: 
     let mut offset = 0;
     while let Some(frame) = frames.recv().await {
         let frame = frame.map_err(|_| Failure::Microphone)?;
+        if offset == 0 {
+            tracing::info!(event = "audio.first_frame");
+        }
         voice.send_modify(|v| v.level = level(&frame));
         let pcm = frame.iter().flat_map(|s| ((*s * 32768.) as i16).to_le_bytes()).collect();
         let item = Input { frame: Some(Frame::Audio(Audio { offset, pcm })) };
@@ -195,14 +204,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_long_pause_and_an_inference_backlog_do_not_end_desktop_capture() {
-        let (mic, frames) = mpsc::unbounded_channel();
+        let (mic, frames) = mpsc::channel(4);
         let (voice, _) = watch::channel(Voice::default());
         let (events, rx) = mpsc::channel(1);
         let (tx, mut input) = mpsc::channel(1);
         let client = exchange(frames, tx, voice, ReceiverStream::new(rx));
         let server = async {
             for i in 0..601 {
-                mic.send(Ok([0.; ports::FRAME_LEN])).unwrap();
+                mic.send(Ok([0.; ports::FRAME_LEN])).await.unwrap();
                 let Some(Frame::Audio(chunk)) = input.recv().await.unwrap().frame else {
                     panic!("missing audio");
                 };
@@ -215,7 +224,7 @@ mod tests {
                 sleep(Duration::from_secs(11)).await;
                 events.send(Ok(Event { change: Some(Change::Revision(i.to_string())) })).await.unwrap();
             }
-            let result = Outcome { state: State::Committed.into(), text: "Complete".into() };
+            let result = Outcome { history: HistoryStatus::Queued.into(), text: "Complete".into() };
             events.send(Ok(Event { change: Some(Change::Result(result)) })).await.unwrap();
         };
         let (result, ()) = tokio::join!(client, server);

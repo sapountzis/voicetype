@@ -8,6 +8,7 @@ function showTab(name) {
   $("history").hidden = name !== "history";
   $("settings").hidden = name !== "settings";
   if (name === "history") $("list").focus();
+  else loadSettings();
 }
 $("tab-history").onclick = () => showTab("history");
 $("tab-settings").onclick = () => showTab("settings");
@@ -35,7 +36,8 @@ function countLabel(n, noun) {
   return `${n} ${noun}${n === 1 ? "" : "s"}`;
 }
 
-let refresh = 0;
+let loading;
+let requested;
 const issues = new Map();
 function report(area, message) {
   if (message) issues.set(area, message);
@@ -49,18 +51,35 @@ $("reload").onclick = () => {
   loadSettings();
 };
 
-async function loadHistory(fresh) {
-  const generation = ++refresh;
+function loadHistory(fresh) {
+  // Collapse a burst of committed rows into one follow-up query.
+  requested = requested === false ? false : fresh;
+  if (!loading) loading = refreshHistory();
+  return loading;
+}
+
+async function refreshHistory() {
+  try {
+    while (requested !== undefined) {
+      const fresh = requested;
+      requested = undefined;
+      await readHistory(fresh);
+    }
+  } finally {
+    loading = undefined;
+  }
+}
+
+async function readHistory(fresh) {
   const before = entries[0]?.id;
   let open;
   try {
     const updated = await invoke("history_list");
-    if (generation !== refresh) return;
     open = current();
     entries = updated;
     report("history", null);
   } catch {
-    if (generation === refresh) report("history", "History unavailable. Check the speech service and retry.");
+    report("history", "History unavailable. Check the speech service and retry.");
     return;
   }
   const top = entries[0]?.id;
@@ -186,19 +205,17 @@ async function del() {
 }
 $("delete").onclick = del;
 
-$("retry").onclick = () => invoke("retry");
 // the status bar uses the tray's status wording
 const STATUS = { Idle: "Ready", Recording: "Recording", Transcribing: "Transcribing…" };
 function showPhase(p) {
-  $("retry").disabled = p !== "Idle";
   $("status").textContent = STATUS[p];
   $("statusbar").dataset.phase = p;
 }
 Promise.all([
   listen("phase", (e) => showPhase(e.payload)),
-  listen("history-changed", () => {
+  listen("history-changed", ({ payload }) => {
+    report("persistence", payload ? "Some transcripts could not be saved to History." : null);
     loadHistory(true);
-    loadSettings();
   }),
   invoke("get_phase").then(showPhase),
 ]).then(() => window.diagnostics.report("ready"));
